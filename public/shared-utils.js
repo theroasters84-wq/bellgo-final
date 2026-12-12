@@ -50,14 +50,6 @@ if (window.location.search.includes('debug=true') || localStorage.getItem('bellg
             console.log("📊 Ζητήθηκαν Στατιστικά από τον Server.");
         };
 
-        const btnAnalytics = document.createElement('button');
-        btnAnalytics.innerHTML = '📈 Αναλυτικά';
-        btnAnalytics.style.cssText = btnStyle;
-        btnAnalytics.onclick = () => {
-            if(window.socket) window.socket.emit('get-dev-analytics');
-            console.log("📈 Ζητήθηκαν Αναλυτικά Προγραμματιστή...");
-        };
-
         const btnWipeData = document.createElement('button');
         btnWipeData.innerHTML = '🗑️ ΔΙΑΓΡΑΦΗ ΔΕΔΟΜΕΝΩΝ';
         btnWipeData.style.cssText = btnStyle + "background:#EF4444; color:#fff; border:none;";
@@ -91,20 +83,12 @@ if (window.location.search.includes('debug=true') || localStorage.getItem('bellg
         devToolbar.appendChild(btnClearLogs);
         devToolbar.appendChild(btnCheckStorage);
         devToolbar.appendChild(btnGetStats);
-        devToolbar.appendChild(btnAnalytics);
         devToolbar.appendChild(btnWipeData);
         devToolbar.appendChild(btnReload);
         devToolbar.appendChild(btnLogin);
         devToolbar.appendChild(closeBtn);
 
         logContainer.appendChild(devToolbar);
-        
-        // Αυτόματη ακρόαση για το Analytics Result ώστε να τυπώνεται στην κονσόλα
-        setTimeout(() => {
-            if(window.socket) {
-                window.socket.on('dev-analytics-data', (data) => console.log('📈 ANALYTICS DATA:', data));
-            }
-        }, 3000);
 
     function attachDebugger() {
         if (!document.body) { setTimeout(attachDebugger, 100); return; }

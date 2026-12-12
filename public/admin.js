@@ -398,33 +398,52 @@ export const Admin = {
     },
     
     changeAdminPassword: () => {
-        if (window.App.adminPin) {
+        const promptAndSaveNewAdminPass = () => {
+            // ✅ FIX: Double Confirmation for Admin Password
+            const p1 = prompt("1/2. Ορίστε νέο Κωδικό Διαχειριστή:");
+            if (!p1) return;
+            
+            const p2 = prompt("2/2. Επιβεβαίωση Κωδικού:");
+            if (!p2) return;
+
+            if (p1.trim() === p2.trim()) {
+                const finalPass = p1.trim();
+                window.socket.emit('save-store-settings', { adminPin: finalPass });
+                window.App.hasAdminPin = true;
+                window.App.adminPin = true;
+                alert("✅ Ο κωδικός ενημερώθηκε επιτυχώς!");
+            } else {
+                alert("❌ Οι κωδικοί δεν ταιριάζουν. Προσπαθήστε ξανά.");
+            }
+        };
+
+        if (window.App.hasAdminPin || window.App.adminPin) {
             const current = prompt("🔒 Εισάγετε τον ΤΡΕΧΟΝΤΑ Κωδικό Διαχειριστή:");
             if (current === null) return;
-            if (current !== String(window.App.adminPin)) return alert("❌ Λάθος Κωδικός!");
+            const handleVerify = (res) => {
+                if (res && res.success) {
+                    promptAndSaveNewAdminPass();
+                } else if (res && res.reason === 'rate_limited') {
+                    alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                } else {
+                    alert("❌ Λάθος Κωδικός!");
+                }
+            };
+            if (typeof window.App.verifyPinWithServer === 'function') {
+                window.App.verifyPinWithServer(current.trim(), 'adminPin', handleVerify);
+            } else {
+                window.socket.emit('verify-pin', { pin: current.trim(), email: window.App.userData.store, pinType: 'adminPin' });
+                window.socket.once('pin-verified', handleVerify);
+            }
+            return;
         }
 
-        // ✅ FIX: Double Confirmation for Admin Password
-        const p1 = prompt("1/2. Ορίστε νέο Κωδικό Διαχειριστή:");
-        if (!p1) return;
-        
-        const p2 = prompt("2/2. Επιβεβαίωση Κωδικού:");
-        if (!p2) return;
-
-        if (p1.trim() === p2.trim()) {
-            const finalPass = p1.trim();
-            window.socket.emit('save-store-settings', { adminPin: finalPass });
-            window.App.adminPin = finalPass;
-            alert("✅ Ο κωδικός ενημερώθηκε επιτυχώς!");
-        } else {
-            alert("❌ Οι κωδικοί δεν ταιριάζουν. Προσπαθήστε ξανά.");
-        }
+        promptAndSaveNewAdminPass();
     },
 
     forgotPin: () => {
         if(confirm("Να σταλεί email επαναφοράς PIN στο email του καταστήματος;")) {
             window.socket.emit('forgot-pin', { email: window.App.userData.store });
-            alert("Το email εστάλη! Ελέγξτε τα εισερχόμενά σας.");
         }
     },
 

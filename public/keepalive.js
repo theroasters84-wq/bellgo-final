@@ -224,7 +224,7 @@ const KeepAlive = {
                 }
 
                 // Αν ΔΕΝ έχει Fake Lock και βγει / κλειδώσει την οθόνη
-                if (Notification.permission === 'granted' && !window.Capacitor) {
+                if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !window.Capacitor) {
                     try {
                         if (navigator.serviceWorker && navigator.serviceWorker.ready) {
                             const lang = document.documentElement.lang || 'el';
@@ -361,6 +361,8 @@ const BellGoBot = {
                     </ol>`;
             }
 
+            const innerBox = document.createElement('div');
+            innerBox.style.cssText = "background:#ffffff; color:#1f2937; border-radius:20px; padding:25px; max-width:360px; width:100%; box-shadow:0 10px 30px rgba(0,0,0,0.3); text-align:center;";
             innerBox.innerHTML = `
                 <div style="font-size:50px; margin-bottom:10px;">🔒</div>
                 <h2 style="color:#10B981; margin:0 0 10px 0;">Κλείδωμα Εφαρμογής</h2>
@@ -372,6 +374,7 @@ const BellGoBot = {
                 <button onclick="BellGoBot.finish()" style="background:#2196F3; color:white; padding:12px 30px; border:none; border-radius:30px; font-weight:bold; font-size:16px; cursor:pointer;">ΤΟ ΕΚΑΝΑ ✅</button>
                 <button onclick="BellGoBot.finish()" style="background:none; border:none; color:#6b7280; margin-top:15px; cursor:pointer; font-size:12px; font-weight:bold;">Κλείσιμο</button>
             `;
+            box.appendChild(innerBox);
         }
     },
 
@@ -381,7 +384,7 @@ const BellGoBot = {
             KeepAlive.init();
         }
         // 2. Request Notification Permission if needed
-        if (Notification.permission === 'default') {
+        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
             Notification.requestPermission().then(() => {
                 BellGoBot.nextStep();
             });

@@ -477,25 +477,40 @@ window.App = {
     },
 
     editStoreNamePrompt: () => {
-        const requiredPin = App.adminPin || App.storePin;
-        if (!requiredPin) {
+        const hasAnyPin = Boolean(App.hasAdminPin || App.hasStorePin || App.adminPin || App.storePin);
+        if (!hasAnyPin) {
             alert("⏳ Παρακαλώ περιμένετε να φορτώσουν οι ρυθμίσεις...");
             return;
         }
 
         const enteredPin = prompt("🔐 Εισάγετε τον Κωδικό Διαχειριστή (PIN) για αλλαγή ονόματος:");
-        if (enteredPin !== requiredPin) {
-            if (enteredPin !== null) alert("❌ Λάθος κωδικός!");
-            return;
-        }
-        
-        const currentName = document.getElementById('inpStoreNameHeader').value || "";
-        const newName = prompt("📝 Ορίστε το νέο όνομα του καταστήματος:", currentName);
-        
-        if (newName && newName.trim() !== "" && newName.trim() !== currentName) {
-            window.socket.emit('save-store-name', newName.trim());
-            document.getElementById('inpStoreNameHeader').value = newName.trim();
-            localStorage.setItem('bellgo_store_name', newName.trim());
+        if (enteredPin === null) return;
+
+        const pinType = (App.hasAdminPin || App.adminPin) ? 'adminPin' : 'pin';
+        const onVerified = (res) => {
+            if (!res || !res.success) {
+                if (res && res.reason === 'rate_limited') {
+                    alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                } else {
+                    alert("❌ Λάθος κωδικός!");
+                }
+                return;
+            }
+            const currentName = document.getElementById('inpStoreNameHeader').value || "";
+            const newName = prompt("📝 Ορίστε το νέο όνομα του καταστήματος:", currentName);
+            
+            if (newName && newName.trim() !== "" && newName.trim() !== currentName) {
+                window.socket.emit('save-store-name', newName.trim());
+                document.getElementById('inpStoreNameHeader').value = newName.trim();
+                localStorage.setItem('bellgo_store_name', newName.trim());
+            }
+        };
+
+        if (typeof App.verifyPinWithServer === 'function') {
+            App.verifyPinWithServer(enteredPin.trim(), pinType, onVerified);
+        } else {
+            window.socket.emit('verify-pin', { pin: enteredPin.trim(), email: userData.store, pinType });
+            window.socket.once('pin-verified', onVerified);
         }
     },
 

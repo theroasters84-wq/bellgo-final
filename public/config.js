@@ -7,6 +7,7 @@ export const firebaseConfig = {
     appId: "1:799314495253:web:baf6852f2a065c3a2e8b1c"
 };
 
-export const stripeKey = 'pk_live_ΕΔΩ_ΒΑΖΕΙΣ_ΤΟ_ΔΙΚΟ_ΣΟΥ_LIVE_PUBLISHABLE_KEY'; // Βάλε το πραγματικό σου Live Publishable Key εδώ
+// ✅ Safe Publishable Key fallback (ορίζεται runtime μέσω window.STRIPE_PUBLISHABLE_KEY ή /stripe-config, χωρίς broken placeholder)
+export const stripeKey = (typeof window !== 'undefined' && typeof window.STRIPE_PUBLISHABLE_KEY === 'string') ? window.STRIPE_PUBLISHABLE_KEY : '';
 
 export const vapidKey = "BDUWH0UaYagUPXGB8BM59VFRBW8FMbgOy7YcbBHxT4aJ6rN0Jms-0dGWXIODGYWoSSHomos4gg1GOTZn6k70JcM";

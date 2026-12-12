@@ -523,7 +523,7 @@ window.App = {
             let appName = "";
             if (s.provider === 'alpha') { appName = "Nexi SoftPOS"; }
             else if (s.provider === 'eurobank') { appName = "Worldline Smart POS"; }
-            else if (s.provider === 'piraeus') { pkg = "gr.epay.softpos"; appName = "epay SoftPOS"; }
+            else if (s.provider === 'piraeus') { appName = "epay SoftPOS"; }
             else { alert("Άγνωστος πάροχος."); return; }
 
             try { navigator.clipboard.writeText(amount.toString()); } catch(e){}
@@ -589,7 +589,11 @@ window.UnlockPIN = {
                 if(window.socket) window.socket.emit('set-user-status', 'online');
                 UnlockPIN.clear();
             } else {
-                alert(App.t('wrong_pin') || "❌ Λάθος PIN!");
+                if (data && data.reason === 'rate_limited') {
+                    alert(data.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                } else {
+                    alert(App.t('wrong_pin') || "❌ Λάθος PIN!");
+                }
                 UnlockPIN.clear();
             }
         });
@@ -597,8 +601,12 @@ window.UnlockPIN = {
     close: () => { document.getElementById('pinUnlockModal').style.display = 'none'; UnlockPIN.clear(); },
     forgot: () => {
         if (confirm(App.t('forgot_pin_confirm') || "Να σταλεί email επαναφοράς PIN στο κατάστημα;")) {
-            if(window.socket) window.socket.emit('forgot-pin', { email: userData.store });
-            alert(App.t('email_sent_inform') || "Το email εστάλη! Ενημερώστε τον διαχειριστή.");
+            if(window.socket) {
+                window.socket.emit('forgot-pin', { email: userData.store });
+                window.socket.once('forgot-pin-response', (res) => {
+                    alert((res && res.message) || App.t('email_sent_inform') || "Το email εστάλη! Ενημερώστε τον διαχειριστή.");
+                });
+            }
         }
     }
 };

@@ -8,41 +8,52 @@ const admin = require("firebase-admin");
 const nodemailer = require('nodemailer'); // ✅ NEW: Email Module
 const Logic = require('./logic'); // ✅ Import Logic Module
 
-// ✅ EMAIL CONFIGURATION (Ρυθμίστε το εδώ)
+// ✅ EMAIL CONFIGURATION (Από μεταβλητές περιβάλλοντος .env)
+const EMAIL_SERVICE = process.env.EMAIL_SERVICE || 'gmail';
+const EMAIL_USER = process.env.EMAIL_USER || '';
+const EMAIL_PASS = process.env.EMAIL_PASS || '';
+if (!EMAIL_USER || !EMAIL_PASS) {
+    console.warn('⚠️ Email Warning: EMAIL_USER or EMAIL_PASS is not set in environment variables.');
+}
 const transporter = nodemailer.createTransport({
-    service: 'gmail', 
+    service: EMAIL_SERVICE,
     auth: {
-        user: 'theroasters84@gmail.com',
-        pass: 'goit nsbk wsae awwc'
+        user: EMAIL_USER,
+        pass: EMAIL_PASS
     }
 });
 
-// ✅ STRIPE SETUP (Χρήση μεταβλητών περιβάλλοντος για τα Live κλειδιά)
-const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_51SwnsPJcEtNSGviLf1RB1NTLaHJ3LTmqqy9LM52J3Qc7DpgbODtfhYK47nHAy1965eNxwVwh9gA4PTuizOxhMPil00dIoebxMx';
-const stripe = require('stripe')(STRIPE_SECRET_KEY);
-const STRIPE_CLIENT_ID = process.env.STRIPE_CLIENT_ID || 'ca_TxCnGjK4GvUPXuJrE5CaUW9NeUdCeow6'; 
+// ✅ STRIPE SETUP (Αποκλειστικά από μεταβλητές περιβάλλοντος - χωρίς hardcoded fallbacks)
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || '';
+if (!STRIPE_SECRET_KEY) {
+    console.warn('⚠️ Stripe Warning: STRIPE_SECRET_KEY is not set in environment variables.');
+}
+const stripe = STRIPE_SECRET_KEY ? require('stripe')(STRIPE_SECRET_KEY) : null;
+const STRIPE_PUBLISHABLE_KEY = process.env.STRIPE_PUBLISHABLE_KEY || '';
+const STRIPE_CLIENT_ID = process.env.STRIPE_CLIENT_ID || '';
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
-const YOUR_DOMAIN = process.env.YOUR_DOMAIN || 'https://bellgo-final.onrender.com'; 
+if (!STRIPE_WEBHOOK_SECRET) {
+    console.warn('⚠️ Stripe Warning: STRIPE_WEBHOOK_SECRET is not set in environment variables.');
+}
+const YOUR_DOMAIN = process.env.YOUR_DOMAIN || 'https://bellgo-final.onrender.com';
 
-// ✅ PRICE LIST (LIVE PRICE IDs)
-const PRICE_BASIC = process.env.PRICE_BASIC || 'price_1TDRNXJAVbLLS5IpL2kral1o';   // 4€
-const PRICE_PREMIUM = process.env.PRICE_PREMIUM || 'price_1TDRNaJAVbLLS5Ip8prJmGrD'; // 10€
-const PRICE_DELIVERY = process.env.PRICE_DELIVERY || 'price_1TDRNYJAVbLLS5Ip2cDXB22R';
-const PRICE_TABLES = process.env.PRICE_TABLES || 'price_1TDRNbJAVbLLS5IpeKBVsVvh';
-const PRICE_POS = process.env.PRICE_POS || 'price_1TDRNYJAVbLLS5Ipnsrk6rhY';
-const PRICE_LOYALTY = process.env.PRICE_LOYALTY || 'price_1TDRNYJAVbLLS5Ippmnf0Qzw';
-const PRICE_PROMO = process.env.PRICE_PROMO || 'price_1TUqpLJAVbLLS5IpSTH4GNys'; // 🎁 10€ Offer All-in-one
+// ✅ PRICE LIST (Από μεταβλητές περιβάλλοντος .env)
+const PRICE_BASIC = process.env.PRICE_BASIC || '';
+const PRICE_PREMIUM = process.env.PRICE_PREMIUM || '';
+const PRICE_DELIVERY = process.env.PRICE_DELIVERY || '';
+const PRICE_TABLES = process.env.PRICE_TABLES || '';
+const PRICE_POS = process.env.PRICE_POS || '';
+const PRICE_LOYALTY = process.env.PRICE_LOYALTY || '';
+const PRICE_PROMO = process.env.PRICE_PROMO || '';
 
-// ✅ NEW: Αντιστοίχιση Stripe Price IDs με Features
-// ⚠️ ΠΡΟΣΟΧΗ: Αντικατέστησε τα 'price_xxx' με τα πραγματικά ID από το Stripe Dashboard
-const FEATURE_PRICES = {
-    [PRICE_BASIC]: 'pack_chat', // ✅ BellGo Basic (4€) -> Pack 1
-    [PRICE_PREMIUM]: 'pack_manager', // ✅ Premium (10€) -> Pack 2
-    [PRICE_DELIVERY]: 'pack_delivery',
-    [PRICE_TABLES]: 'pack_tables',
-    [PRICE_POS]: 'pack_pos',
-    [PRICE_LOYALTY]: 'pack_loyalty'
-};
+// ✅ Αντιστοίχιση Stripe Price IDs με Features
+const FEATURE_PRICES = {};
+if (PRICE_BASIC) FEATURE_PRICES[PRICE_BASIC] = 'pack_chat';       // BellGo Basic (4€) -> Pack 1
+if (PRICE_PREMIUM) FEATURE_PRICES[PRICE_PREMIUM] = 'pack_manager'; // Premium (10€) -> Pack 2
+if (PRICE_DELIVERY) FEATURE_PRICES[PRICE_DELIVERY] = 'pack_delivery';
+if (PRICE_TABLES) FEATURE_PRICES[PRICE_TABLES] = 'pack_tables';
+if (PRICE_POS) FEATURE_PRICES[PRICE_POS] = 'pack_pos';
+if (PRICE_LOYALTY) FEATURE_PRICES[PRICE_LOYALTY] = 'pack_loyalty';
 
 /* ---------------- FIREBASE ADMIN SETUP ---------------- */
 let db;
@@ -59,6 +70,7 @@ try {
 
 /* ---------------- SERVER SETUP ---------------- */
 const app = express();
+app.set('trust proxy', 1); // ✅ Σωστή ανίχνευση client IP & protocol πίσω από reverse proxy (Render)
 app.use(cors());
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -71,11 +83,15 @@ const io = new Server(server, {
 let storesData = {};
 let activeUsers = {}; 
 const tempBlacklist = new Set();
+const verifiedOrderSessions = new Map();
+const pendingOrderSessions = new Map();
+const processingStripeSessions = new Set();
 
 // ✅ STRIPE ROUTES & WEBHOOKS (Mounted BEFORE express.json)
 const stripeRoutes = require('./stripe-routes')({
-    stripe, STRIPE_WEBHOOK_SECRET, STRIPE_CLIENT_ID, YOUR_DOMAIN, 
-    PRICE_BASIC, PRICE_PREMIUM, PRICE_PROMO, FEATURE_PRICES, db, storesData, activeUsers, io, admin
+    stripe, STRIPE_PUBLISHABLE_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_CLIENT_ID, YOUR_DOMAIN, 
+    PRICE_BASIC, PRICE_PREMIUM, PRICE_PROMO, FEATURE_PRICES, db, storesData, activeUsers, io, admin,
+    verifiedOrderSessions, pendingOrderSessions, processingStripeSessions
 });
 app.use('/', stripeRoutes);
 
@@ -142,6 +158,17 @@ app.get('/staff/driver', (req, res) => { res.sendFile(path.join(__dirname, 'publ
 
 // ✅ NEW: Explicit Route για το Trapaizei (Table Ordering)
 app.get('/trapaizei.html', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'trapaizei.html')); });
+
+// ✅ Backward compatibility για legacy Android QR links (/reward.html -> /loyalty.html)
+app.get('/reward.html', (req, res) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(req.query || {})) {
+        if (k === 'orderId' && !req.query.order) q.set('order', String(v));
+        else q.set(k, String(v));
+    }
+    const qs = q.toString();
+    res.redirect(`/loyalty.html${qs ? '?' + qs : ''}`);
+});
 
 app.get('/staff/login', (req, res) => { res.sendFile(path.join(__dirname, 'public', 'login.html')); });
 app.get('/admin', (req, res) => { res.redirect('/manage/login.html'); }); // ✅ Redirect στο νέο isolated path
@@ -242,7 +269,7 @@ io.on('connection', (socket) => {
     });
 });
 
-require('./socket-events')({ io, storesData, activeUsers, tempBlacklist, db, admin, stripe, YOUR_DOMAIN, transporter });
+require('./socket-events')({ io, storesData, activeUsers, tempBlacklist, db, admin, stripe, YOUR_DOMAIN, transporter, verifiedOrderSessions, pendingOrderSessions, processingStripeSessions });
 
 /* ---------------- CRON JOBS & TIMERS ---------------- */
 require('./cron-jobs')({ io, storesData, activeUsers, db, transporter, YOUR_DOMAIN, admin });

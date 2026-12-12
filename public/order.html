@@ -15,20 +15,7 @@
     <meta name="apple-mobile-web-app-title" content="Delivery">
 
     <link rel="manifest" id="dynamicManifest">
-    <link rel="stylesheet" href="/style.css">
-
-    <style>
-        /* ✅ Header Responsive Fix (Αποτρέπει το κόψιμο των κουμπιών στα κινητά) */
-        .store-info { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 0 5px; }
-        #storeNameHeader { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: bold; font-size: 15px; }
-        .header-actions { flex-shrink: 0; display: flex; align-items: center; overflow-x: auto; scrollbar-width: none; }
-        .header-actions::-webkit-scrollbar { display: none; }
-        
-        @media (max-width: 450px) {
-            .header-actions .btn-header-install span[data-i18n] { display: none !important; }
-            .header-actions .btn-header-install { padding: 6px 8px !important; font-size: 18px !important; display: flex; align-items: center; justify-content: center; }
-        }
-    </style>
+    <link rel="stylesheet" href="/style.css?v=2">
 
     <script src="https://js.stripe.com/v3/"></script>
     <script src="/socket.io/socket.io.js"></script>
@@ -219,40 +206,77 @@
     </div>
 
     <div id="appContent" style="display:none;">
-        <div class="header" style="width: 100%; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; padding-left: max(15px, env(safe-area-inset-left)) !important; padding-right: max(15px, env(safe-area-inset-right)) !important;">
-            <div class="header-left" style="flex-shrink:0;">
-                <!-- ✅ NEW: Hamburger Menu Button -->
-                <button id="btnCustomerMenuToggle" onclick="App.showMenuOptions()" style="background:transparent; border:none; color:var(--text-main); font-size:28px; cursor:pointer; padding:0; margin-right:10px;">☰</button>
-                <button id="btnStatusMini" class="btn-status-mini" onclick="App.maximizeStatus()">
-                    ⏳ <span id="miniStatusText">...</span>
-                </button>
+        <div class="header order-header">
+            <div class="order-header-top">
+                <div class="header-left order-header-left">
+                    <!-- ✅ Hamburger Menu Button με σαφή ετικέτα -->
+                    <button id="btnCustomerMenuToggle" type="button" class="btn-menu-toggle" onclick="App.showMenuOptions()" title="Επιλογές παραγγελίας &amp; κράτησης" aria-label="Μενού επιλογών">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">☰</span>
+                            <span class="btn-label" data-i18n="menu_btn">Μενού</span>
+                        </span>
+                    </button>
+                    <button id="btnStatusMini" type="button" class="btn-status-mini" onclick="App.maximizeStatus()" title="Κατάσταση παραγγελίας">
+                        ⏳ <span id="miniStatusText">...</span>
+                    </button>
+                </div>
+
+                <div class="store-info order-store-info">
+                    <span id="storeNameHeader">...</span>
+                </div>
+
+                <div class="lang-switcher order-lang-switcher" role="group" aria-label="Επιλογή γλώσσας / Language" title="Αλλαγή γλώσσας (EL / EN)">
+                    <button type="button" id="lang-el" class="lang-option active" onclick="App.setLanguage('el')" aria-label="Ελληνικά">EL</button>
+                    <button type="button" id="lang-en" class="lang-option" onclick="App.setLanguage('en')" aria-label="English">EN</button>
+                </div>
             </div>
 
-            <div class="store-info">
-                <span id="storeNameHeader">...</span>
-                
-                <!-- ✅ GOOGLE TRANSLATE WIDGET -->
-                <div id="google_translate_element" style="display:inline-block; margin-left:10px; transform:scale(0.8); transform-origin:left center; z-index: 9999;"></div>
-                <script type="text/javascript">
-                  function googleTranslateElementInit() {
-                    new google.translate.TranslateElement({ pageLanguage: 'el', layout: google.translate.TranslateElement.InlineLayout.SIMPLE }, 'google_translate_element');
-                  }
-                </script>
-                <script type="text/javascript" src="https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
-            </div>
-            <div class="header-actions">
-                 <div class="lang-switcher">
-                    <span id="lang-el" class="lang-option active" onclick="App.setLanguage('el')">EL</span>
-                    <span id="lang-en" class="lang-option" onclick="App.setLanguage('en')">EN</span>
+            <div class="order-header-toolbar">
+                <div class="header-actions order-header-actions">
+                    <button id="btnMyBill" type="button" class="btn-header-install header-action-btn btn-action-bill" onclick="App.openMyBill()" style="display:none;" title="Προβολή λογαριασμού &amp; παραγγελιών" aria-label="Λογαριασμός">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">📝</span>
+                            <span class="btn-label" data-i18n="my_bill">Λογαριασμός</span>
+                        </span>
+                    </button>
+                    <button id="btnHeaderMyRes" type="button" class="btn-header-install header-action-btn btn-action-res" style="display:none;" onclick="App.openMyReservations()" title="Οι κρατήσεις μου" aria-label="Κρατήσεις">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">🍽️</span>
+                            <span class="btn-label" data-i18n="reservations">Κρατήσεις</span>
+                            <span id="resBadgeHeader" class="header-res-badge" style="display:none;">0</span>
+                        </span>
+                    </button>
+                    <button id="btnReview" type="button" class="btn-header-install header-action-btn btn-action-review" style="display:none;" onclick="App.openReview()" title="Αξιολόγηση καταστήματος" aria-label="Αξιολόγηση">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">⭐</span>
+                            <span class="btn-label" data-i18n="review">Αξιολόγηση</span>
+                        </span>
+                    </button>
+                    <button id="btnCallWaiterAdmin" type="button" class="btn-header-install header-action-btn btn-action-waiter" onclick="App.callWaiterAdmin()" style="display:none;" title="Κλήση σερβιτόρου" aria-label="Σερβιτόρος">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">🛎️</span>
+                            <span class="btn-label" data-i18n="call">Σερβιτόρος</span>
+                        </span>
+                    </button>
+                    <button id="btnInstallHeader" type="button" class="btn-header-install header-action-btn btn-action-install" onclick="App.installPWA()" title="Εγκατάσταση εφαρμογής" aria-label="Εφαρμογή">
+                        <span class="header-btn-inner">
+                            <span class="btn-icon-glyph" aria-hidden="true">📲</span>
+                            <span class="btn-label" data-i18n="app">Εφαρμογή</span>
+                        </span>
+                    </button>
                 </div>
-                <button id="btnReview" class="btn-header-install" style="display:none; background:#FFD700; color:black; margin-right:5px;" onclick="App.openReview()">⭐ <span data-i18n="review">ΑΞΙΟΛΟΓΗΣΗ</span></button>
-                <button id="btnHeaderMyRes" class="btn-header-install" style="display:none; background:#333; color:white; margin-right:5px; align-items:center; gap:5px;" onclick="App.openMyReservations()">
-                    🍽️ <span style="font-size:10px;" data-i18n="reservations">ΚΡΑΤΗΣΕΙΣ</span>
-                    <span id="resBadgeHeader" style="display:none; background:red; color:white; border-radius:50%; padding:1px 5px; font-size:10px; font-weight:bold;">0</span>
-                </button>
-                <button id="btnMyBill" class="btn-header-install" onclick="App.openMyBill()" style="display:none; background:#3897f0; color:white; margin-right:5px;">📝 <span data-i18n="my_bill">ΛΟΓΑΡΙΑΣΜΟΣ</span></button>
-                <button id="btnCallWaiterAdmin" class="btn-header-install" onclick="App.callWaiterAdmin()" style="display:none; background:#F59E0B; color:white; margin-right:5px;">🛎️ <span data-i18n="call">ΚΛΗΣΗ</span></button>
-                <button id="btnInstallHeader" class="btn-header-install" onclick="App.installPWA()">📲 <span data-i18n="app">APP</span></button>
+
+                <!-- ✅ GOOGLE TRANSLATE WIDGET -->
+                <div class="header-translate" title="Αυτόματη μετάφραση σελίδας (Google Translate)">
+                    <span class="translate-icon" aria-hidden="true">🌐</span>
+                    <div id="google_translate_element"></div>
+                    <script type="text/javascript">
+                      function googleTranslateElementInit() {
+                        new google.translate.TranslateElement({ pageLanguage: 'el', layout: google.translate.TranslateElement.InlineLayout.SIMPLE }, 'google_translate_element');
+                      }
+                    </script>
+                    <script type="text/javascript" src="https://translate.google.com/translate_a/element.js?cb=googleTranslateElementInit"></script>
+                </div>
             </div>
         </div>
 
@@ -270,21 +294,30 @@
                 <div id="panelIcon" class="toggle-icon">▲</div>
             </div>
             <div class="panel-content">
-                <div class="address-bar" style="flex-wrap:wrap; gap:5px;">
-                    <span id="displayAddress">...</span>
-                    <!-- ✅ NEW: BOOKING BUTTON -->
-                    <button id="btnMyRes" onclick="App.openMyReservations()" style="display:none; background:#333; color:white; border:none; padding:5px 10px; border-radius:5px; margin-left:5px; cursor:pointer; font-weight:bold; position:relative;">
-                        🍽️ <span id="resBadge" style="display:none; position:absolute; top:-5px; right:-5px; background:red; color:white; border-radius:50%; padding:2px 5px; font-size:10px;">0</span>
-                    </button>
-                    <button id="btnBookTable" onclick="App.openBookingModal()" style="display:none; background:#9C27B0; color:white; border:none; padding:5px 10px; border-radius:5px; margin-left:5px; cursor:pointer; font-weight:bold;">📅 ΚΡΑΤΗΣΗ</button>
-                    <button class="btn-edit" onclick="App.editDetails()">✏️ <span id="editDetailsText" data-i18n="change">Αλλαγή</span></button>
+                <div class="address-bar order-address-bar">
+                    <div id="displayAddress" class="display-address">...</div>
+                    <div class="address-bar-actions">
+                        <!-- ✅ BOOKING BUTTONS -->
+                        <button id="btnMyRes" type="button" class="btn-address-action btn-address-res" onclick="App.openMyReservations()" style="display:none;" title="Οι κρατήσεις μου" aria-label="Κρατήσεις">
+                            🍽️ <span data-i18n="reservations">Κρατήσεις</span> <span id="resBadge" class="address-res-badge" style="display:none;">0</span>
+                        </button>
+                        <button id="btnBookTable" type="button" class="btn-address-action btn-address-book" onclick="App.openBookingModal()" style="display:none;" title="Κράτηση τραπεζιού">📅 <span data-i18n="book_btn">Κράτηση</span></button>
+                        <button type="button" class="btn-edit" onclick="App.editDetails()" title="Αλλαγή στοιχείων">✏️ <span id="editDetailsText" data-i18n="change">Αλλαγή</span></button>
+                    </div>
                 </div>
-                
-                <textarea id="orderText" class="order-text" 
-                    placeholder="Γράψτε εδώ...&#10;(⚠️ Για πληρωμή με ΚΑΡΤΑ, επιλέξτε προϊόντα από τον κατάλογο!)" 
-                    data-i18n-placeholder="write_here_card_warning"
-                    oninput="App.handleInput()">
-                </textarea>
+
+                <div id="visualCartContainer" class="visual-cart-container" aria-live="polite"></div>
+
+                <div class="order-notes-wrapper">
+                    <label for="orderText" class="order-notes-label">
+                        <span aria-hidden="true">📝</span>
+                        <span data-i18n="order_notes_label">Σημειώσεις παραγγελίας (προαιρετικό)</span>
+                    </label>
+                    <textarea id="orderText" class="order-text order-notes-input"
+                        placeholder="Π.χ. χωρίς κρεμμύδι, μέτριο, χτυπήστε κουδούνι..."
+                        data-i18n-placeholder="order_notes_placeholder"
+                        oninput="App.handleInput()"></textarea>
+                </div>
                 
                 <div id="liveTotal" data-i18n="total_zero">ΣΥΝΟΛΟ: 0.00€</div>
 
@@ -313,6 +346,6 @@
         </div>
     </div>
 
-    <script type="module" src="/order.js?v=6"></script>
+    <script type="module" src="/order.js?v=7"></script>
 </body>
 </html>

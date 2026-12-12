@@ -205,50 +205,76 @@
             if (window.App) {
                 const t = window.App.t || ((k) => k);
                 window.App.changeStorePin = function() {
-                    if (window.App.storePin) {
+                    const askAndSave = () => {
+                        const p1 = prompt(t('new_pin_prompt') || "1/2. Εισάγετε νέο PIN Εισόδου (4 ψηφία):");
+                        if (!p1) return;
+                        const p2 = prompt(t('confirm_pin_prompt') || "2/2. Επιβεβαίωση PIN:");
+                        if (!p2) return;
+
+                        if (p1 === p2) {
+                            if (p1.length === 4 && !isNaN(p1)) {
+                                window.socket.emit('save-store-settings', { pin: p1 });
+                                alert(t('pin_updated') || "✅ Το PIN Εισόδου ενημερώθηκε!");
+                            } else {
+                                alert(t('pin_4_digits') || "❌ Το PIN πρέπει να αποτελείται από 4 αριθμούς.");
+                            }
+                        } else {
+                            alert(t('pins_not_match') || "❌ Τα PIN δεν ταιριάζουν.");
+                        }
+                    };
+                    if (window.App.hasStorePin || window.App.storePin) {
                         const current = prompt(t('current_pin_prompt') || "🔒 Εισάγετε το ΤΡΕΧΟΝ PIN:");
                         if (current === null) return;
-                        if (current !== String(window.App.storePin)) return alert(t('wrong_pin') || "❌ Λάθος PIN!");
-                    }
-
-                    const p1 = prompt(t('new_pin_prompt') || "1/2. Εισάγετε νέο PIN Εισόδου (4 ψηφία):");
-                    if (!p1) return;
-                    const p2 = prompt(t('confirm_pin_prompt') || "2/2. Επιβεβαίωση PIN:");
-                    if (!p2) return;
-
-                    if (p1 === p2) {
-                        if (p1.length === 4 && !isNaN(p1)) {
-                            window.socket.emit('save-store-settings', { pin: p1 });
-                            alert(t('pin_updated') || "✅ Το PIN Εισόδου ενημερώθηκε!");
+                        const onVerify = (res) => {
+                            if (res && res.success) askAndSave();
+                            else if (res && res.reason === 'rate_limited') alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες.");
+                            else alert(t('wrong_pin') || "❌ Λάθος PIN!");
+                        };
+                        if (typeof window.App.verifyPinWithServer === 'function') {
+                            window.App.verifyPinWithServer(current.trim(), 'pin', onVerify);
                         } else {
-                            alert(t('pin_4_digits') || "❌ Το PIN πρέπει να αποτελείται από 4 αριθμούς.");
+                            window.socket.emit('verify-pin', { pin: current.trim(), email: window.App.userData.store, pinType: 'pin' });
+                            window.socket.once('pin-verified', onVerify);
                         }
-                    } else {
-                        alert(t('pins_not_match') || "❌ Τα PIN δεν ταιριάζουν.");
+                        return;
                     }
+                    askAndSave();
                 };
                 window.App.changeAdminLockPin = function() {
-                    if (window.App.adminPin) {
+                    const askAndSave = () => {
+                        const p1 = prompt(t('new_admin_pin_prompt') || "1/2. Εισάγετε ΝΕΟ Κωδικό Διαχειριστή (Lock):");
+                        if (!p1) return;
+                        const p2 = prompt(t('confirm_admin_pin_prompt') || "2/2. Επιβεβαίωση Κωδικού:");
+                        if (!p2) return;
+
+                        if (p1 === p2) {
+                            if (p1.length >= 4) {
+                                window.socket.emit('save-store-settings', { adminPin: p1 });
+                                alert(t('admin_pin_updated') || "✅ Ο Κωδικός Διαχειριστή ενημερώθηκε!");
+                            } else {
+                                alert(t('admin_pin_length') || "❌ Ο κωδικός πρέπει να έχει τουλάχιστον 4 χαρακτήρες.");
+                            }
+                        } else {
+                            alert(t('pins_not_match') || "❌ Οι κωδικοί δεν ταιριάζουν.");
+                        }
+                    };
+                    if (window.App.hasAdminPin || window.App.adminPin) {
                         const current = prompt(t('current_admin_pin_prompt') || "🔒 Εισάγετε τον ΤΡΕΧΟΝΤΑ Κωδικό Διαχειριστή:");
                         if (current === null) return;
-                        if (current !== String(window.App.adminPin)) return alert(t('wrong_admin_pin') || "❌ Λάθος Κωδικός!");
-                    }
-
-                    const p1 = prompt(t('new_admin_pin_prompt') || "1/2. Εισάγετε ΝΕΟ Κωδικό Διαχειριστή (Lock):");
-                    if (!p1) return;
-                    const p2 = prompt(t('confirm_admin_pin_prompt') || "2/2. Επιβεβαίωση Κωδικού:");
-                    if (!p2) return;
-
-                    if (p1 === p2) {
-                        if (p1.length >= 4) {
-                            window.socket.emit('save-store-settings', { adminPin: p1 });
-                            alert(t('admin_pin_updated') || "✅ Ο Κωδικός Διαχειριστή ενημερώθηκε!");
+                        const onVerify = (res) => {
+                            if (res && res.success) askAndSave();
+                            else if (res && res.reason === 'rate_limited') alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες.");
+                            else alert(t('wrong_admin_pin') || "❌ Λάθος Κωδικός!");
+                        };
+                        if (typeof window.App.verifyPinWithServer === 'function') {
+                            window.App.verifyPinWithServer(current.trim(), 'adminPin', onVerify);
                         } else {
-                            alert(t('admin_pin_length') || "❌ Ο κωδικός πρέπει να έχει τουλάχιστον 4 χαρακτήρες.");
+                            window.socket.emit('verify-pin', { pin: current.trim(), email: window.App.userData.store, pinType: 'adminPin' });
+                            window.socket.once('pin-verified', onVerify);
                         }
-                    } else {
-                        alert(t('pins_not_match') || "❌ Οι κωδικοί δεν ταιριάζουν.");
+                        return;
                     }
+                    askAndSave();
                 };
             }
         });

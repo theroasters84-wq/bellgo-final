@@ -77,10 +77,6 @@ window.App = {
     isLoginScreen: true, // Flag for Sundromes
     applyFeatureVisibility: () => {} 
 };
-try {
-    const savedFeats = localStorage.getItem('bellgo_temp_features');
-    if(savedFeats) window.App.features = JSON.parse(savedFeats);
-} catch(e){}
 
 let currentPinMode = 'enter'; 
 let tempPin = '';
@@ -313,19 +309,8 @@ window.Staff = {
                     let features = subData.features || {};
                     let plan = subData.plan;
 
-                    // ✅ NEW: Merge Temp Features (Simulation)
-                    const tempFeatures = localStorage.getItem('bellgo_temp_features');
-                    if (tempFeatures) {
-                        isActive = true; // Force active for simulation
-                        try { features = { ...features, ...JSON.parse(tempFeatures) }; } catch(e){}
-                        plan = 'custom'; // ✅ Force custom plan to respect features
-                    }
-
                     if (isActive) {
                         const sessionData = { name: name, email: userEmail, store: subData.storeId || adminEmail, role: role, plan: plan, features: features };
-                        // ✅ FIX: Clear any temp features from simulation to ensure clean state
-                        localStorage.removeItem('bellgo_temp_features');
-                        
                         localStorage.setItem('bellgo_session', JSON.stringify(sessionData));
 
                         const hasPremium = plan === 'premium' || plan === 'custom' || (features && (features.pack_manager || features.pack_delivery || features.pack_tables || features.pack_pos || features.pack_loyalty));
@@ -349,6 +334,8 @@ window.Staff = {
             } else {
                 if (res.reason === 'whitelist_rejected') {
                     alert(t('whitelist_rejected') || "⛔ Δεν έχετε άδεια πρόσβασης!\nΤο email σας δεν βρίσκεται στη λίστα εγκεκριμένων υπαλλήλων (Whitelist).");
+                } else if (res.reason === 'rate_limited') {
+                    alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
                 } else {
                     alert(t('wrong_pin') || "❌ Λάθος PIN!");
                 }
@@ -389,13 +376,6 @@ window.Admin = {
             adminUser = { email: email, personalEmail: personalEmail, displayName: name || "Admin" };
             adminPlan = data.plan; 
             adminUser.features = data.features || {}; 
-            
-            // ✅ NEW: Merge Temp Features (Simulation)
-            const tempFeatures = localStorage.getItem('bellgo_temp_features');
-            if (tempFeatures) { 
-                try { adminUser.features = { ...adminUser.features, ...JSON.parse(tempFeatures) }; } catch(e){} 
-                adminPlan = 'custom'; 
-            }
 
             socket.emit('check-pin-status', { email: email });
         }
@@ -417,13 +397,6 @@ window.Admin = {
                 adminPlan = data.plan;
                 adminUser.features = data.features || {};
 
-                // ✅ NEW: Merge Temp Features (Simulation)
-                const tempFeatures = localStorage.getItem('bellgo_temp_features');
-                if (tempFeatures) { 
-                    try { adminUser.features = { ...adminUser.features, ...JSON.parse(tempFeatures) }; } catch(e){} 
-                    adminPlan = 'custom'; 
-                }
-
                 socket.emit('check-pin-status', { email: email });
             }
 
@@ -435,8 +408,8 @@ window.Admin = {
         if(!email) return alert("Βάλτε το email σας στο πεδίο από πάνω!");
 
         const forceLive = localStorage.getItem('use_live_backend') === 'true';
-        const isLocal = window.location.hostname !== 'bellgo.onrender.com';
-        const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo.onrender.com";
+        const isLocal = !window.location.hostname.includes('onrender.com');
+        const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
 
         const res = await fetch(`${baseUrl}/create-checkout-session`, {
             method: 'POST',
@@ -530,6 +503,8 @@ socket.on('pin-verified', (res) => {
         } else {
             if (res.reason === 'whitelist_rejected') {
                 alert(t('whitelist_rejected') || "⛔ Δεν έχετε άδεια πρόσβασης!\nΤο email σας δεν βρίσκεται στη λίστα εγκεκριμένων υπαλλήλων (Whitelist).");
+            } else if (res.reason === 'rate_limited') {
+                alert(res.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
             } else {
                 alert(t('wrong_pin') || "❌ Λάθος PIN!");
             }

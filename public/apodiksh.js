@@ -236,6 +236,19 @@ export const Apodiksh = {
 
         if (method === 'softpos' && window.PaySystem) {
              if (window.App && window.App.softPosSettings && window.App.softPosSettings.enabled) {
+                 try {
+                     let orderText = `[ΤΑΜΕΙΑΚΗ 📠]\n💳 ΚΑΡΤΑ\n---\n`;
+                     Apodiksh.cashRegItems.forEach(item => orderText += `${item.name}: ${item.price.toFixed(2)}\n`);
+                     orderText += `✅ PAID`;
+                     localStorage.setItem('bellgo_pending_softpos', JSON.stringify({
+                         context: 'cashreg',
+                         text: orderText,
+                         total: total,
+                         issueReceipt: true,
+                         source: 'Admin (Ταμείο)',
+                         timestamp: Date.now()
+                     }));
+                 } catch(e) {}
                  window.PaySystem.triggerSoftPosPayment(total, 'cashreg');
                  return;
              }

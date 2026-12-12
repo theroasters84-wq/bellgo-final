@@ -401,7 +401,11 @@
                         if(window.socket) window.socket.emit('set-user-status', 'online');
                         UnlockPIN.clear();
                     } else {
-                        alert(t('wrong_pin') || "❌ Λάθος PIN!");
+                        if (data && data.reason === 'rate_limited') {
+                            alert(data.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                        } else {
+                            alert(t('wrong_pin') || "❌ Λάθος PIN!");
+                        }
                         UnlockPIN.clear();
                     }
                 });
@@ -409,8 +413,12 @@
             close: () => { document.getElementById('pinUnlockModal').style.display = 'none'; UnlockPIN.clear(); },
             forgot: () => {
                 if (confirm(t('forgot_pin_confirm') || "Να σταλεί email επαναφοράς PIN στο κατάστημα;")) {
-                    if(window.socket) window.socket.emit('forgot-pin', { email: userData.store });
-                    alert(t('email_sent_inform') || "Το email εστάλη! Ενημερώστε τον διαχειριστή.");
+                    if(window.socket) {
+                        window.socket.emit('forgot-pin', { email: userData.store });
+                        window.socket.once('forgot-pin-response', (res) => {
+                            alert((res && res.message) || t('email_sent_inform') || "Το email εστάλη! Ενημερώστε τον διαχειριστή.");
+                        });
+                    }
                 }
             }
         };
@@ -1296,7 +1304,8 @@
                 if (existingOrder) {
                     let finalBody = txt;
                     if (cv > 0 && App.coverPrice > 0) {
-                        finalBody += `\n${cv} ΚΟΥΒΕΡ:${(cv * App.coverPrice).toFixed(2)}`;
+                        // ✅ FIX: Μοναδιαία τιμή κουβέρ (όλοι οι υπολογισμοί πολλαπλασιάζουν qty * unitPrice)
+                        finalBody += `\n${cv} ΚΟΥΒΕΡ:${App.coverPrice.toFixed(2)}`;
                     }
                     window.socket.emit('add-items', { id: existingOrder.id, items: finalBody });
                     alert((t('added_items') || "Προστέθηκαν! ➕") + ` (Τραπέζι ${tbl})`);
@@ -1304,18 +1313,24 @@
                     document.getElementById('inpTable').value = '';
                     document.getElementById('inpCovers').value = '';
                     document.getElementById('inpOrderText').value = '';
+                    App.handleInput();
                     document.getElementById('liveTotal').innerText = `${t('total') || 'ΣΥΝΟΛΟ'}: 0.00€`;
                     if(document.getElementById('cartCountBadge')) document.getElementById('cartCountBadge').style.display = 'none';
                     App.setPayment('cash');
                     return;
                 }
 
+                let finalNewBody = txt;
+                if (cv > 0 && App.coverPrice > 0) {
+                    // ✅ FIX: Προσθήκη χρέωσης κουβέρ και στις νέες παραγγελίες με μοναδιαία τιμή
+                    finalNewBody += `\n${cv} ΚΟΥΒΕΡ:${App.coverPrice.toFixed(2)}`;
+                }
                 const header = `[ΤΡ: ${tbl||'-'} | AT: ${cvStr||'-'} | ${payIcon}]`;
-                window.socket.emit('new-order', `${header}\n${txt}`);
-                App.handleInput();
+                window.socket.emit('new-order', `${header}\n${finalNewBody}`);
                 document.getElementById('inpTable').value = '';
                 document.getElementById('inpCovers').value = '';
                 document.getElementById('inpOrderText').value = '';
+                App.handleInput();
                 document.getElementById('liveTotal').innerText = `${t('total') || 'ΣΥΝΟΛΟ'}: 0.00€`;
                 if(document.getElementById('cartCountBadge')) document.getElementById('cartCountBadge').style.display = 'none';
                 App.setPayment('cash');
@@ -1337,8 +1352,9 @@
                 document.getElementById('actionModal').style.display='none'; document.getElementById('myOrdersOverlay').style.display='none';
                 const o = App.allActiveOrders.find(x=>x.id===App.selectedOrderId); if(!o)return;
                 App.updatingOrderId=o.id; 
-                const t=o.text.match(/ΤΡ:\s*(\d+)/); if(t)document.getElementById('inpTable').value=t[1];
-                const c=o.text.match(/AT:\s*(\d+)/); if(c)document.getElementById('inpCovers').value=c[1];
+                // ✅ FIX: Αποφυγή σκίασης της συνάρτησης t()
+                const tableMatch = o.text.match(/ΤΡ:\s*([^|\]]+)/); if(tableMatch) document.getElementById('inpTable').value = tableMatch[1].trim();
+                const coversMatch = o.text.match(/AT:\s*(\d+)/); if(coversMatch) document.getElementById('inpCovers').value = coversMatch[1];
                 const btn=document.getElementById('btnSendOrder'); btn.innerHTML=`<span data-i18n="update_order">${t('update_order')||"ΕΝΗΜΕΡΩΣΗ"}</span> ➕`; btn.classList.add('update-mode');
                 document.getElementById('cancelUpdateBtn').style.display='block';
                 const p = document.getElementById('orderPanel');

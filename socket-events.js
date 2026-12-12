@@ -46,12 +46,28 @@ module.exports = function(context) {
 
             await Logic.getStoreData(storeName, db, storesData);
 
+            if (socket.store && socket.store !== storeName) {
+                socket.leave(socket.store);
+                socket.leave(`${socket.store}__admin`);
+                socket.leave(`${socket.store}__staff`);
+                socket.leave(`${socket.store}__customer`);
+            }
+            socket.leave(`${storeName}__admin`);
+            socket.leave(`${storeName}__staff`);
+            socket.leave(`${storeName}__customer`);
+
             socket.store = storeName;
             socket.username = username;
-            socket.role = data.role || 'waiter'; 
-            if (data.role === 'customer') socket.role = 'customer';
+            socket.role = Logic.normalizeRole(data.role, 'waiter');
 
-            socket.join(storeName); 
+            socket.join(storeName);
+            if (socket.role === 'admin') {
+                socket.join(`${storeName}__admin`);
+            } else if (socket.role === 'customer') {
+                socket.join(`${storeName}__customer`);
+            } else {
+                socket.join(`${storeName}__staff`);
+            }
             console.log(`[🚀 JOIN] Ο ${username} (Role: ${socket.role}) μπήκε στο κατάστημα: ${storeName}`); 
 
             const key = `${storeName}_${username}`;
@@ -90,11 +106,12 @@ module.exports = function(context) {
 
         socket.on('check-table-status', (data) => {
             const store = getMyStore();
-            if (!store || !data.table) return;
+            if (!store || !data || !data.table) return;
             
-            const tableRegex = new RegExp(`\\[ΤΡ:\\s*${data.table}(?:\\s+|\\]|\\|)`);
+            const safeTable = String(data.table).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const tableRegex = new RegExp(`\\[ΤΡ:\\s*${safeTable}(?:\\s+|\\]|\\|)`);
             const activeOrder = store.orders.find(o => {
-                return tableRegex.test(o.text) && !o.text.includes('💳 PAID');
+                return o && typeof o.text === 'string' && tableRegex.test(o.text) && !o.text.includes('💳 PAID');
             });
 
             if (activeOrder) {
@@ -105,14 +122,25 @@ module.exports = function(context) {
         });
 
         socket.on('update-token', (data) => {
-            const safeUsername = (data.username || '').trim();
+            if (!socket.store || !data) return;
+            const isObj = typeof data === 'object' && data !== null;
+            const tokenValue = isObj ? data.token : (typeof data === 'string' ? data : null);
+            if (!tokenValue) return;
+
+            const requestedUsername = isObj ? (data.username || '').trim() : (socket.username || '').trim();
+            const safeUsername = Logic.isAdminRole(socket.role)
+                ? (requestedUsername || socket.username || '').trim()
+                : (socket.username || requestedUsername || '').trim();
+            if (!safeUsername) return;
+
             const key = `${socket.store}_${safeUsername}`;
-            let currentRole = data.role || 'waiter';
-            let currentIsNative = data.isNative || false;
+            const socketNormalizedRole = Logic.normalizeRole(socket.role, 'waiter');
+            let currentRole = socketNormalizedRole;
+            let currentIsNative = isObj ? !!data.isNative : false;
 
             if (activeUsers[key]) {
-                activeUsers[key].fcmToken = data.token;
-                currentRole = activeUsers[key].role;
+                activeUsers[key].fcmToken = tokenValue;
+                currentRole = Logic.normalizeRole(activeUsers[key].role, socketNormalizedRole);
                 currentIsNative = activeUsers[key].isNative;
             }
             if (storesData[socket.store]) {
@@ -121,12 +149,18 @@ module.exports = function(context) {
                 }
                 const existing = storesData[socket.store].staffTokens[safeUsername];
                 if (!activeUsers[key] && existing) {
-                    currentRole = existing.role;
+                    currentRole = Logic.normalizeRole(existing.role, socketNormalizedRole);
                     currentIsNative = existing.isNative;
                 }
-                if (data.role) currentRole = data.role; // ✅ Force role from client
+                if (isObj && data.role) {
+                    const requestedRole = Logic.normalizeRole(data.role, currentRole);
+                    // Αποτροπή κλιμάκωσης ρόλου σε admin από non-admin socket
+                    if (requestedRole !== 'admin' || Logic.isAdminRole(socket.role)) {
+                        currentRole = requestedRole;
+                    }
+                }
                 storesData[socket.store].staffTokens[safeUsername] = {
-                    token: data.token,
+                    token: tokenValue,
                     role: currentRole,
                     isNative: currentIsNative
                 };
@@ -136,36 +170,47 @@ module.exports = function(context) {
 
         socket.on('save-menu', (data) => {
             const store = getMyStore();
-            if (store) {
-                try {
-                    let newMenuData = [];
-                    let mode = 'permanent';
-                    if (Array.isArray(data)) {
-                        newMenuData = data;
-                    } else if (data.menu) {
-                        newMenuData = data.menu;
-                        mode = data.mode || 'permanent';
-                    }
-                    store.menu = JSON.parse(JSON.stringify(newMenuData));
-                    if (mode === 'permanent') {
-                        store.permanentMenu = JSON.parse(JSON.stringify(newMenuData));
-                    }
-                    Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-                } catch (e) {
-                    console.error(e);
+            if (!store || !data) return;
+            if (!Logic.isAdminRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'save-menu' from non-admin (${socket.username || socket.id}, role=${socket.role})`);
+                return;
+            }
+            try {
+                let newMenuData = [];
+                let mode = 'permanent';
+                if (Array.isArray(data)) {
+                    newMenuData = data;
+                } else if (data.menu) {
+                    newMenuData = data.menu;
+                    mode = data.mode || 'permanent';
                 }
+                store.menu = JSON.parse(JSON.stringify(newMenuData));
+                if (mode === 'permanent') {
+                    store.permanentMenu = JSON.parse(JSON.stringify(newMenuData));
+                }
+                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+            } catch (e) {
+                console.error(e);
             }
         });
 
         socket.on('chat-message', (data) => {
-            if (socket.store) {
-                io.to(socket.store).emit('chat-message', { sender: socket.username, text: data.text });
+            if (!socket.store || !data || !data.text) return;
+            if (!Logic.isStaffRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'chat-message' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+                return;
             }
+            io.to(socket.store).emit('chat-message', { sender: socket.username, text: data.text });
         });
 
         socket.on('reset-wallet', (targetName) => {
             const store = getMyStore();
-            if (store && store.wallets) {
+            if (!store) return;
+            if (!Logic.isAdminRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'reset-wallet' from non-admin (${socket.username || socket.id}, role=${socket.role}) for store ${socket.store}`);
+                return;
+            }
+            if (store.wallets) {
                 if (targetName === 'ALL') {
                     store.wallets = {};
                 } else if (store.wallets[targetName] !== undefined) {
@@ -177,81 +222,50 @@ module.exports = function(context) {
 
         socket.on('get-wallet-data', () => {
             const store = getMyStore();
-            if (store) {
-                socket.emit('wallet-update', store.wallets || {});
+            if (!store) return;
+            if (!Logic.isStaffRole(socket.role)) {
+                socket.emit('wallet-update', {});
+                return;
             }
+            socket.emit('wallet-update', store.wallets || {});
         });
 
         socket.on('save-expenses', (data) => {
             const store = getMyStore();
-            if (store) {
-                const now = new Date();
-                const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Europe/Athens' });
-                const [year, month, day] = dateStr.split('-');
-                const monthKey = `${year}-${month}`;
-                if (!store.stats) store.stats = {};
-                if (!store.stats[monthKey]) store.stats[monthKey] = { orders: 0, turnover: 0, days: {} };
-                if (!store.stats[monthKey].days[day]) store.stats[monthKey].days[day] = { orders: 0, turnover: 0 };
-                store.stats[monthKey].days[day].expenses = { text: data.text, total: data.total, wages: data.wages, wagesList: data.wagesList || [] };
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+            if (!store || !data || typeof data !== 'object') return;
+            if (!Logic.isAdminRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'save-expenses' from non-admin (${socket.username || socket.id}, role=${socket.role}) for store ${socket.store}`);
+                return;
             }
+            const now = new Date();
+            const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Europe/Athens' });
+            const [year, month, day] = dateStr.split('-');
+            const monthKey = `${year}-${month}`;
+            if (!store.stats) store.stats = {};
+            if (!store.stats[monthKey]) store.stats[monthKey] = { orders: 0, turnover: 0, days: {} };
+            if (!store.stats[monthKey].days[day]) store.stats[monthKey].days[day] = { orders: 0, turnover: 0 };
+            store.stats[monthKey].days[day].expenses = { text: data.text, total: data.total, wages: data.wages, wagesList: data.wagesList || [] };
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         });
 
         socket.on('get-stats', () => {
             const store = getMyStore();
-            if (store && store.stats && socket.role === 'admin') {
+            if (store && store.stats && Logic.isAdminRole(socket.role)) {
                 socket.emit('stats-data', store.stats);
             } else {
                 socket.emit('stats-data', {});
             }
         });
-        
-        socket.on('get-dev-analytics', async () => {
-            const packagePrices = { pack_chat: 4, pack_manager: 10, pack_delivery: 15, pack_tables: 15, pack_pos: 20, pack_loyalty: 5 };
-            let allStores = Object.values(storesData).map(s => ({ name: s.settings.name, email: s.settings.adminEmail, plan: s.settings.plan || 'basic', features: s.settings.features || {} }));
-            if (db) { try { const snapshot = await db.collection('stores').get(); const dbStores = []; snapshot.forEach(doc => { const d = doc.data(); dbStores.push({ name: d.settings?.name || doc.id, email: d.settings?.adminEmail || doc.id, plan: d.settings?.plan || 'basic', features: d.settings?.features || {} }); }); if (dbStores.length > 0) allStores = dbStores; } catch(e) { console.log("Analytics DB Error", e.message); } }
-            const uniqueEmails = [...new Set(allStores.map(s => s.email).filter(e => e && e.includes('@')))];
-            
-            let totalRevenue = 0;
-            const validStores = allStores.filter(s => s.email !== 'debug_room').map(s => {
-                let storeRev = 0;
-                if (s.features) {
-                    for (const [key, price] of Object.entries(packagePrices)) {
-                        if (s.features[key] === true) storeRev += price;
-                    }
-                }
-                s.realRevenue = storeRev;
-                totalRevenue += storeRev;
-                return s;
-            });
 
-            socket.emit('dev-analytics-data', { stores: validStores, emails: uniqueEmails, revenue: totalRevenue });
-        });
-
-        // ✅ NEW: Reset all test subscriptions in Firebase
-        socket.on('dev-reset-subscriptions', async () => {
-            if (db) {
-                try {
-                    const snapshot = await db.collection('stores').get();
-                    const batch = db.batch();
-                    snapshot.forEach(doc => {
-                        const storeRef = db.collection('stores').doc(doc.id);
-                        batch.update(storeRef, { 'settings.features': {}, 'settings.plan': 'basic' });
-                    });
-                    await batch.commit();
-                    for (let key in storesData) {
-                        if (storesData[key].settings) { storesData[key].settings.features = {}; storesData[key].settings.plan = 'basic'; }
-                    }
-                    socket.emit('dev-reset-success');
-                } catch(e) {
-                    console.log("Reset DB Error", e.message);
-                }
+        socket.on('trigger-alarm', (data) => {
+            if (!socket.store) return;
+            if (!Logic.isStaffRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'trigger-alarm' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+                return;
             }
-        });
-
-        socket.on('trigger-alarm', (data) => { 
-            const tName = (typeof data === 'object') ? data.target : data;
-            const source = (typeof data === 'object') ? data.source : "Admin";
+            const tName = (typeof data === 'object' && data !== null) ? data.target : data;
+            const source = (typeof data === 'object' && data !== null) ? data.source : "Admin";
+            if (!tName) return;
             const key = `${socket.store}_${tName}`; 
             let t = activeUsers[key];
             
@@ -260,7 +274,7 @@ module.exports = function(context) {
                 if (store && store.staffTokens && store.staffTokens[tName]) {
                     const tokenData = store.staffTokens[tName];
                     activeUsers[key] = {
-                        store: socket.store, username: tName, role: tokenData.role, socketId: null,
+                        store: socket.store, username: tName, role: Logic.normalizeRole(tokenData.role, 'waiter'), socketId: null,
                         fcmToken: tokenData.token, status: 'offline', lastSeen: Date.now(),
                         isRinging: false, isNative: tokenData.isNative
                     };
@@ -279,7 +293,7 @@ module.exports = function(context) {
             const store = getMyStore();
             if (store && store.staffTokens && store.staffTokens[tName]) {
                 const tokenData = store.staffTokens[tName];
-                Logic.sendPushNotification({ fcmToken: tokenData.token, role: tokenData.role, isNative: tokenData.isNative }, "📞 ΣΕ ΚΑΛΟΥΝ!", `Ο ${source} σε ζητάει!`, { type: "alarm", location: source, targetUser: tName, targetStore: socket.store }, YOUR_DOMAIN, admin, 10);
+                Logic.sendPushNotification({ fcmToken: tokenData.token, role: Logic.normalizeRole(tokenData.role, 'waiter'), isNative: tokenData.isNative }, "📞 ΣΕ ΚΑΛΟΥΝ!", `Ο ${source} σε ζητάει!`, { type: "alarm", location: source, targetUser: tName, targetStore: socket.store }, YOUR_DOMAIN, admin, 10);
             } 
         });
         
@@ -296,24 +310,26 @@ module.exports = function(context) {
 
         socket.on('admin-stop-ringing', () => { 
             const store = getMyStore(); 
-            if(store) {
-                 Object.values(activeUsers).filter(u => u.store === socket.store && (u.role === 'admin' || u.role === 'kitchen' || u.role === 'waiter' || u.role === 'driver')).forEach(u => {
-                     u.isRinging = false;
-                     u.alarmFailed = false;
-                     u.alarmReceived = false;
-                     if (u.socketId) {
-                         io.to(u.socketId).emit('stop-bell');
-                     }
-                 });
-                 Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-            }
+            if (!store || !Logic.isStaffRole(socket.role)) return;
+            Object.values(activeUsers).filter(u => u.store === socket.store && Logic.isStaffRole(u.role)).forEach(u => {
+                u.isRinging = false;
+                u.alarmFailed = false;
+                u.alarmReceived = false;
+                if (u.socketId) {
+                    io.to(u.socketId).emit('stop-bell');
+                }
+            });
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         });
 
         socket.on('alarm-accepted', (data) => {
             let userKey = null;
             if (data && data.store && data.username) {
-                const directKey = `${data.store}_${data.username}`;
-                if (activeUsers[directKey]) userKey = directKey;
+                const normalizedDataStore = String(data.store).toLowerCase().trim();
+                if (!socket.store || socket.store === normalizedDataStore) {
+                    const directKey = `${normalizedDataStore}_${data.username}`;
+                    if (activeUsers[directKey]) userKey = directKey;
+                }
             }
             if (!userKey) {
                 for (const [key, user] of Object.entries(activeUsers)) {
@@ -337,8 +353,11 @@ module.exports = function(context) {
         socket.on('staff-coming', (data) => {
             let userKey = null;
             if (data && data.store && data.username) {
-                const directKey = `${data.store}_${data.username}`;
-                if (activeUsers[directKey]) userKey = directKey;
+                const normalizedDataStore = String(data.store).toLowerCase().trim();
+                if (!socket.store || socket.store === normalizedDataStore) {
+                    const directKey = `${normalizedDataStore}_${data.username}`;
+                    if (activeUsers[directKey]) userKey = directKey;
+                }
             }
             if (!userKey) {
                 for (const [key, user] of Object.entries(activeUsers)) {
@@ -359,7 +378,14 @@ module.exports = function(context) {
         });
 
         socket.on('manual-logout', (data) => { 
-            const tUser = data && data.targetUser ? data.targetUser : socket.username; 
+            if (!socket.store) return;
+            const requestedTarget = data && data.targetUser ? String(data.targetUser).trim() : null;
+            if (requestedTarget && requestedTarget !== socket.username && !Logic.isAdminRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked remote 'manual-logout' of '${requestedTarget}' by non-admin (${socket.username || socket.id}, role=${socket.role})`);
+                return;
+            }
+            const tUser = requestedTarget || socket.username;
+            if (!tUser) return;
             const tKey = `${socket.store}_${tUser}`; 
             const banKey = `${socket.store}_${tUser}`;
             tempBlacklist.add(banKey);
@@ -378,7 +404,7 @@ module.exports = function(context) {
             if (storesData[socket.store] && storesData[socket.store].staffTokens) { 
                 const tokenData = storesData[socket.store].staffTokens[tUser];
                 if (tokenData && tokenData.token) {
-                    Logic.sendPushNotification( { fcmToken: tokenData.token, role: tokenData.role, isNative: tokenData.isNative }, "LOGOUT", "Αποσύνδεση από διαχειριστή", { type: "logout" }, YOUR_DOMAIN, admin );
+                    Logic.sendPushNotification( { fcmToken: tokenData.token, role: Logic.normalizeRole(tokenData.role, 'waiter'), isNative: tokenData.isNative }, "LOGOUT", "Αποσύνδεση από διαχειριστή", { type: "logout" }, YOUR_DOMAIN, admin );
                 }
                 delete storesData[socket.store].staffTokens[tUser];
                 if (db) {
@@ -434,7 +460,7 @@ module.exports = function(context) {
                 // BUG FIX: Ο server ξέχασε τον χρήστη αλλά το κινητό στέλνει ακόμα heartbeat!
                 console.log(`[⚠️ GHOST RECOVERY] Ο ${socket.username} έστελνε heartbeat αλλά έλειπε από τη μνήμη! Επαναφορά σε: ${clientStatus.toUpperCase()}`);
                 activeUsers[key] = {
-                    store: socket.store, username: socket.username, role: socket.role, socketId: socket.id,
+                    store: socket.store, username: socket.username, role: Logic.normalizeRole(socket.role, 'waiter'), socketId: socket.id,
                     fcmToken: (storesData[socket.store]?.staffTokens?.[socket.username]?.token) || null,
                     status: clientStatus, lastSeen: Date.now(),
                     isRinging: false, isNative: false 

@@ -184,34 +184,32 @@ export const AdminUI = {
 
     unlockSettings: () => {
         const pin = document.getElementById('inpUnlockPin').value.trim();
-        
-        if (window.App.adminPin) {
-            if (pin === String(window.App.adminPin).trim()) {
+        if (!pin) return;
+        const pinType = (window.App.hasAdminPin || window.App.adminPin) ? 'adminPin' : 'any';
+
+        const handleResult = (data) => {
+            if (data && data.success) {
                 window.App.settingsUnlocked = true;
                 const lock = document.getElementById('settingsLockOverlay');
                 if(lock) lock.style.display = 'none';
                 document.getElementById('settingsLockedArea').style.minHeight = ''; 
             } else {
-                alert("Λάθος Κωδικός Διαχειριστή!");
+                if (data && data.reason === 'rate_limited') {
+                    alert(data.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                } else {
+                    alert(pinType === 'adminPin' ? "Λάθος Κωδικός Διαχειριστή!" : "Λάθος PIN!");
+                }
                 document.getElementById('inpUnlockPin').value = '';
             }
-            return;
+        };
+
+        if (window.App && typeof window.App.verifyPinWithServer === 'function') {
+            window.App.verifyPinWithServer(pin, pinType, handleResult);
+        } else {
+            const storeEmail = window.App.userData ? window.App.userData.store : null;
+            window.socket.emit('verify-pin', { pin: pin, email: storeEmail, pinType });
+            window.socket.once('pin-verified', handleResult);
         }
-        
-        const storeEmail = window.App.userData ? window.App.userData.store : null;
-        window.socket.emit('verify-pin', { pin: pin, email: storeEmail });
-        
-        window.socket.once('pin-verified', (data) => {
-            if (data.success) {
-                window.App.settingsUnlocked = true;
-                const lock = document.getElementById('settingsLockOverlay');
-                if(lock) lock.style.display = 'none';
-                document.getElementById('settingsLockedArea').style.minHeight = ''; 
-            } else {
-                alert("Λάθος PIN!");
-                document.getElementById('inpUnlockPin').value = '';
-            }
-        });
     },
     
     updateFromLock: (type, val) => {
@@ -293,35 +291,35 @@ export const AdminUI = {
     submitAdminUnlock: () => {
         const pin = document.getElementById('inpAdminUnlockPin').value.trim();
         if (!pin) return;
+        const pinType = (window.App.hasAdminPin || window.App.adminPin) ? 'adminPin' : 'any';
 
-        if (window.App.adminPin) {
-            if (pin === String(window.App.adminPin).trim()) {
+        const handleResult = (data) => {
+            if (data && data.success) {
                 window.App.settingsUnlocked = true;
                 document.getElementById('adminUnlockModal').style.display = 'none';
                 window.App.openSettingsSub('subGeneral');
             } else {
-                alert("❌ Λάθος Κωδικός!");
+                if (data && data.reason === 'rate_limited') {
+                    alert(data.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                } else {
+                    alert(pinType === 'adminPin' ? "❌ Λάθος Κωδικός!" : "❌ Λάθος PIN!");
+                }
             }
+        };
+
+        if (window.App && typeof window.App.verifyPinWithServer === 'function') {
+            window.App.verifyPinWithServer(pin, pinType, handleResult);
         } else {
             const storeEmail = window.App.userData ? window.App.userData.store : null;
-            window.socket.emit('verify-pin', { pin: pin, email: storeEmail });
-            window.socket.once('pin-verified', (data) => {
-                if (data.success) {
-                    window.App.settingsUnlocked = true;
-                    document.getElementById('adminUnlockModal').style.display = 'none';
-                    window.App.openSettingsSub('subGeneral');
-                } else {
-                    alert("❌ Λάθος PIN!");
-                }
-            });
+            window.socket.emit('verify-pin', { pin: pin, email: storeEmail, pinType });
+            window.socket.once('pin-verified', handleResult);
         }
     },
 
     forgotAdminUnlockPin: () => {
-        if (window.App.adminPin) {
+        if (window.App.hasAdminPin || window.App.adminPin) {
             if(confirm("Να σταλεί email επαναφοράς Κωδικού Διαχειριστή;")) {
                 window.socket.emit('forgot-admin-pin', { email: window.App.userData.store });
-                alert("Το email εστάλη! Ελέγξτε τα εισερχόμενά σας.");
                 document.getElementById('adminUnlockModal').style.display = 'none';
             }
         } else {
@@ -429,24 +427,32 @@ export const AdminUI = {
                         const pin = window.AdminFakeLockPIN.value;
                         if(pin.length < 4) return alert("Το PIN πρέπει να είναι 4 ψηφία");
                         if (window.socket) {
-                            window.socket.emit('verify-pin', { pin, email: window.App.userData.store });
-                            window.socket.once('pin-verified', (data) => {
-                                if (data.success) {
+                            const handleResult = (data) => {
+                                if (data && data.success) {
                                     document.getElementById('fakeLockOverlay').style.display = 'none';
                                     document.getElementById('dynamicFakeLockUnlockModal').style.display = 'none';
                                     if (window.socket) window.socket.emit('set-user-status', 'online');
                                     window.AdminFakeLockPIN.clear();
                                 } else {
-                                    alert("❌ Λάθος PIN!");
+                                    if (data && data.reason === 'rate_limited') {
+                                        alert(data.message || "⏳ Πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε λίγα λεπτά.");
+                                    } else {
+                                        alert("❌ Λάθος PIN!");
+                                    }
                                     window.AdminFakeLockPIN.clear();
                                 }
-                            });
+                            };
+                            if (window.App && typeof window.App.verifyPinWithServer === 'function') {
+                                window.App.verifyPinWithServer(pin, 'any', handleResult);
+                            } else {
+                                window.socket.emit('verify-pin', { pin, email: window.App.userData.store });
+                                window.socket.once('pin-verified', handleResult);
+                            }
                         }
                     },
                     forgot: () => {
                         if (confirm("Να σταλεί email επαναφοράς PIN στο κατάστημα;")) {
                             if(window.socket) window.socket.emit('forgot-pin', { email: window.App.userData.store });
-                            alert("Το email εστάλη! Ενημερώστε τον διαχειριστή.");
                         }
                     },
                     close: () => {

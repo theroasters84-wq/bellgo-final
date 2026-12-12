@@ -114,10 +114,14 @@ export function initKitchenSockets(App, userData) {
             if(settings.hours && inpHours) inpHours.value = settings.hours;
             if(settings.schedule) App.scheduleData = settings.schedule;
             
+            // ✅ Server-side PIN status flags (χωρίς έκθεση raw/hashed PIN)
+            App.hasAdminPin = Boolean(settings.hasAdminPin || settings.adminPin);
+            App.hasStorePin = Boolean(settings.hasPin || settings.pin);
+            App.adminPin = App.hasAdminPin;
+            App.storePin = App.hasStorePin;
+
             // ✅ FIX: Να δέχεται και το 0 ως τιμή
             if(settings.coverPrice !== undefined) { 
-                if (settings.adminPin !== undefined) App.adminPin = settings.adminPin;
-                if (settings.pin !== undefined) App.storePin = settings.pin;
                 App.coverPrice = parseFloat(settings.coverPrice); 
                 const inpCover = document.getElementById('inpCoverPrice');
                 if(inpCover) inpCover.value = App.coverPrice; 
@@ -191,7 +195,26 @@ export function initKitchenSockets(App, userData) {
         }
     });
 
+    // ✅ Κεντρικός server-side έλεγχος PIN (συμβατός με scrypt hashing & rate limiting)
+    App.verifyPinWithServer = (pin, pinType = 'any', callback) => {
+        const storeEmail = (userData && userData.store) || (App.userData && App.userData.store) || null;
+        if (!storeEmail || !socket) {
+            if (callback) callback({ success: false, message: "Δεν υπάρχει σύνδεση με τον server." });
+            return;
+        }
+        const requestId = `pin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const onVerified = (res) => {
+            if (res && res.requestId !== undefined && res.requestId !== requestId) return;
+            socket.off('pin-verified', onVerified);
+            if (callback) callback(res || { success: false });
+        };
+        socket.on('pin-verified', onVerified);
+        socket.emit('verify-pin', { pin, email: storeEmail, pinType, requestId });
+    };
+
     socket.on('pin-success', () => { alert((window.App && window.App.t ? window.App.t('pin_changed') : null) || "Το PIN άλλαξε επιτυχώς!"); });
+    socket.on('pin-error', (data) => { if (data && data.error) alert("❌ " + data.error); });
+    socket.on('forgot-pin-response', (res) => { if (res && res.message) alert(res.message); });
     socket.on('chat-message', (data) => App.appendChat(data));
     
 

@@ -172,8 +172,19 @@
         const app = initializeApp(firebaseConfig);
         const messaging = getMessaging(app);
 
-        // STRIPE KEY
-        const stripe = Stripe(stripeKey);
+        // STRIPE KEY (ασφαλής αρχικοποίηση με fallback από /stripe-config)
+        const isValidStripeKey = (key) => typeof key === 'string' && /^pk_(live|test)_[A-Za-z0-9]+$/.test(key);
+        let stripe = (typeof Stripe === 'function' && isValidStripeKey(stripeKey)) ? Stripe(stripeKey) : null;
+        if (!stripe && typeof Stripe === 'function') {
+            fetch('/stripe-config')
+                .then(r => r.ok ? r.json() : null)
+                .then(cfg => {
+                    if (cfg && isValidStripeKey(cfg.publishableKey)) {
+                        stripe = Stripe(cfg.publishableKey);
+                    }
+                })
+                .catch(() => {});
+        }
 
         let isAlarmActive = false;
 
@@ -317,10 +328,16 @@
                     const response = await fetch('/create-checkout-session', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ email: email })
+                        body: JSON.stringify({ email: email, plan: 'basic' })
                     });
                     const session = await response.json();
-                    if (session.id) stripe.redirectToCheckout({ sessionId: session.id });
+                    if (session.url) {
+                        window.location.href = session.url;
+                    } else if (session.id && stripe) {
+                        stripe.redirectToCheckout({ sessionId: session.id });
+                    } else {
+                        alert(session.error || "Σφάλμα σύνδεσης με Stripe.");
+                    }
                 } catch (e) { alert("Stripe Error"); }
             },
 

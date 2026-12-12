@@ -1,85 +1,145 @@
 const Logic = require('./logic');
 
 module.exports = function(socket, context, getMyStore) {
-    const { io, storesData, activeUsers, db, admin, stripe, YOUR_DOMAIN } = context;
+    const { io, storesData, activeUsers, db, admin, stripe, YOUR_DOMAIN, verifiedOrderSessions, pendingOrderSessions, processingStripeSessions } = context;
 
-    // ✅ ΝΕΟΣ ΚΕΝΤΡΙΚΟΣ ΜΗΧΑΝΙΣΜΟΣ ΜΕΙΩΣΗΣ ΑΠΟΘΕΜΑΤΟΣ
+    // ✅ Κεντρικός μηχανισμός μείωσης αποθέματος (κοινός με Stripe webhook fallback)
     const reduceStock = (store, text, actionName) => {
-        if (!store || !store.menu || !Array.isArray(store.menu)) return false;
-        let menuChanged = false;
-        const cleanStr = (s) => s ? s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9α-ωΑ-Ω]/g, "").toLowerCase() : "";
-        console.log(`\n[STOCK DEBUG] === CHECKING STOCK FOR ${actionName} ===`);
-        
-        const lines = text.split('\n');
-        lines.forEach(line => {
-            let cleanLine = line.replace(/✅/g, '').replace(/💶/g, '').replace(/💳/g, '').replace(/\+\+/g, '').replace(/PAID/gi, '').replace(/[\r\n\t]/g, '').trim();
-            if (!cleanLine || cleanLine.startsWith('[') || cleanLine === '---') return;
-
-            let qty = 1;
-            let restLine = cleanLine;
-            const qtyMatch = cleanLine.match(/^(\d+)(?:x|X)?\s+(.*)$/);
-            if (qtyMatch) { qty = parseInt(qtyMatch[1], 10); restLine = qtyMatch[2].trim(); }
-
-            let itemName = restLine;
-            const lastColonIdx = restLine.lastIndexOf(':');
-            if (lastColonIdx !== -1) {
-                const possiblePrice = restLine.substring(lastColonIdx + 1).trim();
-                if (/^[\d.,]+$/.test(possiblePrice)) { itemName = restLine.substring(0, lastColonIdx).trim(); }
-            }
-
-            let baseName = itemName.replace(/\s*\(\+.*?\)$/, '').trim();
-            let safeItemName = cleanStr(itemName);
-            let safeBaseName = cleanStr(baseName);
-            
-            console.log(`[STOCK DEBUG] Line: "${cleanLine}" | Qty: ${qty} | Item: "${itemName}"`);
-
-            let itemFound = false;
-            for (let cat of store.menu) {
-                if (!cat.items || !Array.isArray(cat.items)) continue;
-                let item = cat.items.find(i => {
-                    if (typeof i !== 'object' || !i.name) return false;
-                    let dbName = cleanStr(i.name);
-                    return dbName === safeItemName || dbName === safeBaseName;
-                });
-                if (item) {
-                    itemFound = true;
-                    if (item.useStock) {
-                        console.log(`[STOCK DEBUG] MATCH: "${item.name}" (Stock: ${item.stock}) - Reducing by ${qty}`);
-                        item.stock = (parseInt(item.stock) || 0) - qty;
-                        if (item.stock <= 0) {
-                            item.stock = 0;
-                            item.enabled = false;
-                            console.log(`[STOCK DEBUG] 🚫 OUT OF STOCK! Disabled "${item.name}"`);
-                        }
-                        menuChanged = true;
-                    }
-                }
-            }
-            if (!itemFound) console.log(`[STOCK DEBUG] ⚠️ NOT FOUND in DB!`);
-        });
-        
-        if (menuChanged) {
-            console.log(`[STOCK DEBUG] Saving menu changes to DB...`);
-            if (Logic.saveStoreToFirebase) Logic.saveStoreToFirebase(socket.store, db, storesData);
-            io.to(socket.store).emit('menu-update', store.menu);
-        }
-        console.log(`[STOCK DEBUG] === END STOCK CHECK ===\n`);
-        return menuChanged;
+        return Logic.reduceStock(store, socket.store, text, actionName, io, db, storesData);
     };
 
-    socket.on('new-order', (data) => {
+    socket.on('new-order', async (data) => {
       try {
         const store = getMyStore();
         if (!store || !data) return; 
-        if (!store.settings.statusCustomer && activeUsers[`${socket.store}_${socket.username}`]?.role === 'customer') return;
-        let orderText = data.text || data; 
-        const orderId = data.id || Date.now(); 
+        const callerRole = Logic.normalizeRole(socket.role, 'customer');
+        const activeRole = Logic.normalizeRole(activeUsers[`${socket.store}_${socket.username}`]?.role, callerRole);
+        if (!store.settings.statusCustomer && (callerRole === 'customer' || activeRole === 'customer')) return;
+        let orderText = (typeof data === 'object' && data !== null && data.text !== undefined) ? String(data.text) : String(data); 
+        const orderId = (typeof data === 'object' && data !== null && data.id) ? data.id : Date.now(); 
+        const stripeSessionId = (typeof data === 'object' && data !== null && typeof data.stripeSessionId === 'string') ? data.stripeSessionId.trim() : '';
+        const stripePaymentIntentId = (typeof data === 'object' && data !== null && typeof data.stripePaymentIntentId === 'string') ? data.stripePaymentIntentId.trim() : null;
+        let acquiredSessionLock = false;
+
+        try {
+        // ✅ Προστασία από πλαστή δήλωση PAID από customer χωρίς επαληθευμένη Stripe συνεδρία + idempotency με webhook
+        if (callerRole === 'customer' && /\bPAID\b/i.test(orderText)) {
+            if (stripeSessionId && processingStripeSessions) {
+                if (processingStripeSessions.has(stripeSessionId)) {
+                    console.log(`ℹ️ [ORDER VERIFY] Session ${stripeSessionId} currently processed by webhook. Skipping duplicate client emit.`);
+                    return;
+                }
+                processingStripeSessions.add(stripeSessionId);
+                acquiredSessionLock = true;
+            }
+
+            // ✅ Idempotency: Έλεγχος αν η πληρωμή καταχωρήθηκε ήδη server-side από το Stripe webhook
+            const persistedSession = (stripeSessionId && store.verifiedStripeSessions) ? store.verifiedStripeSessions[stripeSessionId] : null;
+            const existingBySession = stripeSessionId ? store.orders.find(o => o && o.stripeSessionId === stripeSessionId) : null;
+            if (stripeSessionId && ((persistedSession && persistedSession.orderSubmitted) || existingBySession)) {
+                if (persistedSession && persistedSession.submittedBy === 'webhook') {
+                    // Αν παλαιότερος client δεν είχε στείλει orderText στο /create-order-payment, εμπλουτίζουμε την ήδη καταχωρημένη παραγγελία χωρίς διπλοεγγραφή
+                    const targetOrder = existingBySession || store.orders.find(o => o.id == persistedSession.orderId);
+                    if (targetOrder && targetOrder.needsClientDetails) {
+                        targetOrder.text = orderText;
+                        targetOrder.from = socket.username || targetOrder.from;
+                        targetOrder.needsClientDetails = false;
+                        targetOrder.structured = Logic.buildOrderStructuredData(targetOrder, {
+                            payment: {
+                                paid: true,
+                                method: 'card',
+                                source: 'stripe_webhook',
+                                stripeSessionId,
+                                stripePaymentIntentId: stripePaymentIntentId || targetOrder.stripePaymentIntentId || null
+                            }
+                        });
+                        persistedSession.needsClientDetails = false;
+                        persistedSession.orderText = orderText;
+                    }
+                    persistedSession.clientConfirmed = true;
+                    if (verifiedOrderSessions && verifiedOrderSessions.has(stripeSessionId)) {
+                        const memEntry = verifiedOrderSessions.get(stripeSessionId);
+                        memEntry.clientConfirmed = true;
+                        memEntry.needsClientDetails = false;
+                    }
+                    Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+                    console.log(`ℹ️ [ORDER VERIFY] Idempotent sync for webhook-recorded session ${stripeSessionId} in store ${socket.store}.`);
+                    return;
+                }
+                console.warn(`⛔ [PAYMENT] Duplicate PAID order emit blocked for already-used session ${stripeSessionId} in store ${socket.store}`);
+                return;
+            }
+
+            let paymentAuthorized = false;
+
+            if (stripeSessionId && verifiedOrderSessions && verifiedOrderSessions.has(stripeSessionId)) {
+                const sessionEntry = verifiedOrderSessions.get(stripeSessionId);
+                if (sessionEntry && sessionEntry.storeName === socket.store && !sessionEntry.orderSubmitted) {
+                    sessionEntry.orderSubmitted = true;
+                    sessionEntry.submittedBy = 'client';
+                    sessionEntry.orderId = orderId;
+                    if (!store.verifiedStripeSessions) store.verifiedStripeSessions = {};
+                    store.verifiedStripeSessions[stripeSessionId] = {
+                        ...(store.verifiedStripeSessions[stripeSessionId] || {}),
+                        verified: true,
+                        verifiedAt: sessionEntry.verifiedAt || Date.now(),
+                        paymentIntentId: stripePaymentIntentId || (store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].paymentIntentId) || null,
+                        orderSubmitted: true,
+                        submittedBy: 'client',
+                        clientConfirmed: true,
+                        orderId
+                    };
+                    paymentAuthorized = true;
+                }
+            } else if (stripeSessionId && stripeSessionId.startsWith('cs_') && stripe) {
+                try {
+                    const session = await stripe.checkout.sessions.retrieve(stripeSessionId);
+                    const metaStore = session && session.metadata && session.metadata.storeName
+                        ? String(session.metadata.storeName).toLowerCase().trim()
+                        : '';
+                    const alreadyUsed = store.verifiedStripeSessions && store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].orderSubmitted;
+                    if (session && session.payment_status === 'paid' && (!metaStore || metaStore === socket.store) && !alreadyUsed) {
+                        if (!store.verifiedStripeSessions) store.verifiedStripeSessions = {};
+                        store.verifiedStripeSessions[stripeSessionId] = {
+                            ...(store.verifiedStripeSessions[stripeSessionId] || {}),
+                            verified: true,
+                            verifiedAt: Date.now(),
+                            amountTotal: session.amount_total || 0,
+                            paymentIntentId: session.payment_intent || stripePaymentIntentId || null,
+                            orderSubmitted: true,
+                            submittedBy: 'client',
+                            clientConfirmed: true,
+                            orderId
+                        };
+                        paymentAuthorized = true;
+                    }
+                } catch (verifyErr) {
+                    console.error(`❌ [ORDER VERIFY] Stripe session check failed (${stripeSessionId}):`, verifyErr.message);
+                }
+            }
+
+            if (!paymentAuthorized) {
+                console.warn(`⛔ [PAYMENT] Rejected unverified customer PAID order in store ${socket.store} from ${socket.username || socket.id}`);
+                socket.emit('payment-error', { id: orderId, error: "Η online πληρωμή δεν επαληθεύτηκε από το Stripe." });
+                return;
+            }
+
+            if (pendingOrderSessions) pendingOrderSessions.delete(stripeSessionId);
+            if (store.pendingStripeOrders && store.pendingStripeOrders[stripeSessionId]) {
+                delete store.pendingStripeOrders[stripeSessionId];
+            }
+        }
         
         const existingOrder = store.orders.find(o => o.id == orderId);
         
         if (existingOrder) {
+            if (callerRole === 'customer' && existingOrder.from !== socket.username) {
+                console.warn(`⛔ [AUTH] Blocked customer '${socket.username}' from modifying another order (${orderId}) in ${socket.store}`);
+                return;
+            }
             existingOrder.text = orderText; 
             existingOrder.status = 'pending'; 
+            existingOrder.structured = Logic.buildOrderStructuredData(existingOrder);
             Logic.notifyAdmin(socket.store, "ΤΡΟΠΟΠΟΙΗΣΗ 📝", `Αλλαγή στην παραγγελία: ${socket.username}`, null, "", orderId, storesData, activeUsers, io, YOUR_DOMAIN, admin);
         } else {
             const tableMatch = orderText.match(/\[ΤΡ:\s*([^|\]]+)/);
@@ -111,12 +171,23 @@ module.exports = function(socket, context, getMyStore) {
 
             let initialStatus = 'pending';
             let startTime = null;
-            if (socket.role === 'admin') {
+            if (callerRole === 'admin') {
                 initialStatus = 'cooking';
                 startTime = Date.now();
             }
             const newOrder = { id: orderId, text: orderText, from: socket.username, status: initialStatus, store: socket.store };
             if (startTime) newOrder.startTime = startTime;
+            if (stripeSessionId) newOrder.stripeSessionId = stripeSessionId;
+            if (stripePaymentIntentId) newOrder.stripePaymentIntentId = stripePaymentIntentId;
+            newOrder.structured = Logic.buildOrderStructuredData(newOrder, stripeSessionId ? {
+                payment: {
+                    paid: true,
+                    method: 'card',
+                    source: 'stripe_checkout',
+                    stripeSessionId,
+                    stripePaymentIntentId
+                }
+            } : {});
             store.orders.push(newOrder);
             
             reduceStock(store, orderText, 'NEW-ORDER');
@@ -129,7 +200,7 @@ module.exports = function(socket, context, getMyStore) {
             
             let notifTitle = orderText.includes('[PICKUP') ? "NEO PICKUP 🛍️" : "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕";
             
-            if (socket.role !== 'admin') {
+            if (callerRole !== 'admin') {
                 Logic.notifyAdmin(socket.store, notifTitle, `Από: ${socket.username}`, socket.id, locationInfo, orderId, storesData, activeUsers, io, YOUR_DOMAIN, admin, false);
             } else {
                 // Όταν η παραγγελία μπαίνει από τον Admin, είναι ήδη 'cooking' (αποδεκτή).
@@ -140,6 +211,11 @@ module.exports = function(socket, context, getMyStore) {
             }
         }
         Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+        } finally {
+            if (acquiredSessionLock && processingStripeSessions && stripeSessionId) {
+                processingStripeSessions.delete(stripeSessionId);
+            }
+        }
       } catch (e) {
           console.error("❌ New Order Error:", e);
       }
@@ -147,14 +223,18 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('add-items', (data) => {
         const store = getMyStore();
-        if (!store) return;
-        const { id, items } = data; 
+        if (!store || !data) return;
+        const { id, items, stripeSessionId } = data;
+        if (stripeSessionId && store.verifiedStripeSessions && store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].orderSubmitted) {
+            return;
+        }
         const existingOrder = store.orders.find(o => o.id == id);
         if (existingOrder) {
             const lines = (items || "").split('\n').filter(l => l.trim());
             const markedLines = lines.map(l => `++ ${l}`).join('\n');
             existingOrder.text += `\n${markedLines}`;
             existingOrder.status = 'pending';
+            existingOrder.structured = Logic.buildOrderStructuredData(existingOrder);
 
             reduceStock(store, items, 'ADD-ITEMS');
 
@@ -191,6 +271,7 @@ module.exports = function(socket, context, getMyStore) {
             if (!foundOrder) {
                 const orderId = Date.now();
                 const newOrder = { id: orderId, text: `[ΤΡ: ${table} | AT: - | 🛎️]\n👤 Πελάτης\n---\n❗ ΖΗΤΑΕΙ ΕΞΥΠΗΡΕΤΗΣΗ`, from: "ΚΛΗΣΗ ΤΡΑΠΕΖΙΟΥ", status: "pending", store: socket.store, isCalling: true };
+                newOrder.structured = Logic.buildOrderStructuredData(newOrder, { orderType: 'table_call', table: String(table) });
                 store.orders.push(newOrder);
             }
 
@@ -201,10 +282,11 @@ module.exports = function(socket, context, getMyStore) {
 
             if (store.staffTokens) {
                 Object.entries(store.staffTokens).forEach(([username, tData]) => {
-                    if (tData.role === 'admin' || tData.role === 'waiter') {
+                    const tRole = Logic.normalizeRole(tData && tData.role, 'waiter');
+                    if (tRole === 'admin' || tRole === 'waiter') {
                         const key = `${socket.store}_${username}`;
                         if (activeUsers[key] && activeUsers[key].status === 'online') return;
-                        Logic.sendPushNotification({ fcmToken: tData.token, role: tData.role, isNative: tData.isNative }, `🛎️ ΚΛΗΣΗ: ΤΡΑΠΕΖΙ ${table}`, msg, { type: "alarm" }, YOUR_DOMAIN, admin);
+                        Logic.sendPushNotification({ fcmToken: tData.token, role: tRole, isNative: tData.isNative }, `🛎️ ΚΛΗΣΗ: ΤΡΑΠΕΖΙ ${table}`, msg, { type: "alarm" }, YOUR_DOMAIN, admin);
                     }
                 });
             }
@@ -218,7 +300,7 @@ module.exports = function(socket, context, getMyStore) {
     // ✅ Καθαρισμός Καμπάνας μόλις το ανοίξει ο Admin
     socket.on('clear-call', (orderId) => {
         const store = getMyStore();
-        if (!store) return;
+        if (!store || !Logic.isStaffRole(socket.role)) return;
         const o = store.orders.find(x => x.id == orderId);
         if (o && o.isCalling) {
             o.isCalling = false;
@@ -234,20 +316,19 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('accept-order', (id) => {
         const store = getMyStore();
-        if (store) {
-            const o = store.orders.find(x => x.id == id);
-            if (o) {
-                o.status = 'cooking';
-                o.startTime = Date.now();
-                io.to(socket.store).emit('order-changed', { id: o.id, status: 'cooking', startTime: o.startTime });
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-            }
+        if (!store || !Logic.isStaffRole(socket.role)) return;
+        const o = store.orders.find(x => x.id == id);
+        if (o) {
+            o.status = 'cooking';
+            o.startTime = Date.now();
+            io.to(socket.store).emit('order-changed', { id: o.id, status: 'cooking', startTime: o.startTime });
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         }
     });
     
     socket.on('pos-pay', async (data) => {
         const store = getMyStore();
-        if (!store) return;
+        if (!store || !Logic.isStaffRole(socket.role)) return;
         const pos = store.settings.pos || {};
         if (!pos.provider || !pos.id) {
             return socket.emit('pos-result', { success: false, error: "Δεν έχουν οριστεί ρυθμίσεις POS." });
@@ -260,15 +341,58 @@ module.exports = function(socket, context, getMyStore) {
         }
     });
 
+    // ✅ Επαλήθευση Stripe PaymentIntent (όταν υπάρχει stripeId τύπου pi_...)
+    const verifyStripePaymentIntent = async (stripeId, store) => {
+        if (!stripeId || typeof stripeId !== 'string') return { ok: true, skipped: true };
+        // Αν δεν είναι Stripe PaymentIntent ID (π.χ. εξωτερική αναφορά POS/SoftPOS), δεν μπλοκάρουμε τη ροή
+        if (!stripeId.startsWith('pi_')) {
+            console.log(`[STRIPE VERIFY] Non-PaymentIntent reference '${stripeId}', skipping Stripe retrieve.`);
+            return { ok: true, skipped: true };
+        }
+        if (!stripe) {
+            console.warn(`⚠️ [STRIPE VERIFY] Stripe is not configured; cannot verify PaymentIntent ${stripeId}.`);
+            return { ok: true, skipped: true };
+        }
+        const stripeOptions = (store && store.settings && store.settings.stripeConnectId)
+            ? { stripeAccount: store.settings.stripeConnectId }
+            : undefined;
+        try {
+            let paymentIntent;
+            try {
+                paymentIntent = await stripe.paymentIntents.retrieve(stripeId, stripeOptions);
+            } catch (innerErr) {
+                // Fallback σε platform account αν το PaymentIntent δημιουργήθηκε στον κεντρικό λογαριασμό (transfer_data)
+                if (stripeOptions && (innerErr.code === 'resource_missing' || innerErr.statusCode === 404)) {
+                    paymentIntent = await stripe.paymentIntents.retrieve(stripeId);
+                } else {
+                    throw innerErr;
+                }
+            }
+            if (!paymentIntent || paymentIntent.status !== 'succeeded') {
+                const status = paymentIntent ? paymentIntent.status : 'unknown';
+                console.error(`❌ [STRIPE VERIFY] PaymentIntent ${stripeId} not succeeded (status: ${status}).`);
+                return { ok: false, status, error: `Η πληρωμή Stripe δεν έχει ολοκληρωθεί (κατάσταση: ${status}).` };
+            }
+            console.log(`✅ [STRIPE VERIFY] PaymentIntent ${stripeId} verified (succeeded).`);
+            return { ok: true, paymentIntent };
+        } catch (e) {
+            console.error(`❌ [STRIPE VERIFY] Failed to retrieve PaymentIntent ${stripeId}:`, e.message);
+            return { ok: false, error: `Αποτυχία επαλήθευσης πληρωμής Stripe: ${e.message}` };
+        }
+    };
+
     socket.on('quick-order', async (data) => {
         const store = getMyStore();
-        if (!store) return;
+        if (!store || !data) return;
+        if (!Logic.isStaffRole(socket.role)) {
+            console.warn(`⛔ [AUTH] Blocked 'quick-order' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+            return;
+        }
         if (data.method === 'card' && data.stripeId) {
-            try {
-                let stripeOptions = store.settings.stripeConnectId ? { stripeAccount: store.settings.stripeConnectId } : undefined;
-                const paymentIntent = await stripe.paymentIntents.retrieve(data.stripeId, stripeOptions);
-            } catch (e) {
-                console.error("❌ Stripe verification failed:", e.message);
+            const verification = await verifyStripePaymentIntent(data.stripeId, store);
+            if (!verification.ok) {
+                socket.emit('payment-error', { id: data.id || null, stripeId: data.stripeId, error: verification.error });
+                return;
             }
         }
         // ✅ FIX: Ensure (Paso) is always appended for quick orders
@@ -283,6 +407,15 @@ module.exports = function(socket, context, getMyStore) {
             tempOrder.text += '\n[🧾 ΑΠΟΔΕΙΞΗ]';
             tempOrder.aadeQr = "https://www1.aade.gr/tarl/myDATA/timologio/qrcode?mark=mock";
         }
+        tempOrder.structured = Logic.buildOrderStructuredData(tempOrder, {
+            orderType: 'paso',
+            payment: {
+                paid: true,
+                method: data.method === 'card' ? 'card' : 'cash',
+                source: 'staff',
+                stripePaymentIntentId: (data.stripeId && String(data.stripeId).startsWith('pi_')) ? String(data.stripeId) : null
+            }
+        });
         
         // ✅ STAFF CHARGE LOGIC (PASO)
         if (store.settings && store.settings.staffCharge) {
@@ -308,22 +441,26 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('issue-receipt', (id) => {
         const store = getMyStore();
-        if (store) {
-            const o = store.orders.find(x => x.id == id);
-            if (o && !o.text.includes('[🧾 ΑΠΟΔΕΙΞΗ]')) {
-                const einv = store.settings.einvoicing || {};
-                o.text += '\n[🧾 ΑΠΟΔΕΙΞΗ]';
-                if (einv.enabled) {
-                    o.aadeQr = "https://www1.aade.gr/tarl/myDATA/timologio/qrcode?mark=mock";
-                }
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+        if (!store || !Logic.isStaffRole(socket.role)) return;
+        const o = store.orders.find(x => x.id == id);
+        if (o && !o.text.includes('[🧾 ΑΠΟΔΕΙΞΗ]')) {
+            const einv = store.settings.einvoicing || {};
+            o.text += '\n[🧾 ΑΠΟΔΕΙΞΗ]';
+            if (einv.enabled) {
+                o.aadeQr = "https://www1.aade.gr/tarl/myDATA/timologio/qrcode?mark=mock";
             }
+            o.structured = Logic.buildOrderStructuredData(o);
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         }
     });
     
     socket.on('charge-order-to-staff', (data) => {
         const store = getMyStore();
-        if (!store) return;
+        if (!store || !data) return;
+        if (!Logic.isStaffRole(socket.role)) {
+            console.warn(`⛔ [AUTH] Blocked 'charge-order-to-staff' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+            return;
+        }
         const { orderId, staffName, amount, method } = data;
         if (!store.wallets) store.wallets = {};
         const targetWallet = method === 'card' ? 'BANK_CARD' : (staffName || 'Admin');
@@ -339,6 +476,9 @@ module.exports = function(socket, context, getMyStore) {
         const o = store.orders.find(x => x.id == orderId);
         if (o) {
             o.text += `\n✅ PAID (${method === 'card' ? '💳' : '💵'} ${staffName})`;
+            o.structured = Logic.buildOrderStructuredData(o, {
+                payment: { paid: true, method: method === 'card' ? 'card' : 'cash', source: 'staff' }
+            });
             Logic.updateStoreStats(store, o);
             store.orders = store.orders.filter(x => x.id != orderId);
         }
@@ -347,37 +487,36 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('ready-order', (id, silent = false) => {
         const store = getMyStore();
-        if (store) {
-            const o = store.orders.find(x => x.id == id);
-            if (o) {
-                o.status = 'ready';
-                o.readyTime = Date.now();
-                io.to(socket.store).emit('order-changed', { id: o.id, status: 'ready', readyTime: o.readyTime });
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+        if (!store || !Logic.isStaffRole(socket.role)) return;
+        const o = store.orders.find(x => x.id == id);
+        if (o) {
+            o.status = 'ready';
+            o.readyTime = Date.now();
+            io.to(socket.store).emit('order-changed', { id: o.id, status: 'ready', readyTime: o.readyTime });
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+            
+            if (!silent) {
+                const tKey = `${socket.store}_${o.from}`;
+                const tUser = activeUsers[tKey];
+                let notifTitle = o.text.includes('[PICKUP') ? "ΕΤΟΙΜΟ ΓΙΑ ΠΑΡΑΛΑΒΗ! 🛍️" : "ΕΤΟΙΜΟ! 🛵";
+                let notifBody = o.text.includes('[PICKUP') ? "Μπορείτε να περάσετε από το κατάστημα." : "Η παραγγελία έρχεται!";
                 
-                if (!silent) {
-                    const tKey = `${socket.store}_${o.from}`;
-                    const tUser = activeUsers[tKey];
-                    let notifTitle = o.text.includes('[PICKUP') ? "ΕΤΟΙΜΟ ΓΙΑ ΠΑΡΑΛΑΒΗ! 🛍️" : "ΕΤΟΙΜΟ! 🛵";
-                    let notifBody = o.text.includes('[PICKUP') ? "Μπορείτε να περάσετε από το κατάστημα." : "Η παραγγελία έρχεται!";
-                    
-                    if (tUser) {
-                        Logic.sendPushNotification(tUser, notifTitle, notifBody, { type: "alarm" }, YOUR_DOMAIN, admin, 3600);
-                    }
-                    
+                if (tUser) {
+                    Logic.sendPushNotification(tUser, notifTitle, notifBody, { type: "alarm" }, YOUR_DOMAIN, admin, 3600);
                 }
+                
             }
         }
     });
     
     socket.on('assign-delivery', (data) => {
         const store = getMyStore();
-        if(!store) return;
+        if (!store || !data || !Logic.isStaffRole(socket.role)) return;
         const { orderId, targetDriver } = data;
         const order = store.orders.find(o => o.id == orderId);
         if(order) {
             if (targetDriver === 'ALL') {
-                Object.values(activeUsers).filter(u => u.store === socket.store && u.role === 'driver').forEach(u => {
+                Object.values(activeUsers).filter(u => u.store === socket.store && Logic.normalizeRole(u.role, '') === 'driver').forEach(u => {
                     u.isRinging = true;
                     if (u.socketId) {
                         io.to(u.socketId).emit('ring-bell', { source: "ΑΝΑΘΕΣΗ 🛵", location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ" });
@@ -385,7 +524,7 @@ module.exports = function(socket, context, getMyStore) {
                 });
                 if (store.staffTokens) {
                     Object.entries(store.staffTokens).forEach(([username, tokenData]) => {
-                        if (tokenData.role === 'driver') {
+                        if (Logic.normalizeRole(tokenData && tokenData.role, '') === 'driver') {
                             Logic.sendPushNotification({ fcmToken: tokenData.token, role: 'driver', isNative: tokenData.isNative }, "ΝΕΑ ΔΙΑΝΟΜΗ 🛵", "Έτοιμη παραγγελία για διανομή!", { type: "alarm" }, YOUR_DOMAIN, admin);
                         }
                     });
@@ -393,6 +532,7 @@ module.exports = function(socket, context, getMyStore) {
             } else {
                 if (!order.text.includes(`[DRIVER: ${targetDriver}]`)) {
                     order.text += `\n[DRIVER: ${targetDriver}]`;
+                    order.structured = Logic.buildOrderStructuredData(order);
                 }
                 const key = `${socket.store}_${targetDriver}`;
                 const t = activeUsers[key];
@@ -410,28 +550,41 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('driver-take-order', (data) => {
         const store = getMyStore();
-        if (!store) return;
+        if (!store || !data || !Logic.isStaffRole(socket.role)) return;
         const { orderId } = data;
         const order = store.orders.find(o => o.id == orderId);
         if (order) {
             if (order.text.includes('[DRIVER:')) return;
             order.text += `\n[DRIVER: ${socket.username}]`;
+            order.structured = Logic.buildOrderStructuredData(order);
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         }
     });
     
     socket.on('pay-order', async (data) => { 
-        console.log(`[STAFF CHARGE] Received 'pay-order' event for orderId: ${data.id} with method: ${data.method}`);
+        const store = getMyStore();
+        if (!store || !Logic.isStaffRole(socket.role)) {
+            if (store) console.warn(`⛔ [AUTH] Blocked 'pay-order' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+            return;
+        }
+        const isObj = data && typeof data === 'object';
+        const orderId = isObj ? data.id : data;
+        const method = (isObj && data.method) ? data.method : 'cash';
+        const stripeId = (isObj && data.stripeId) ? data.stripeId : null;
+        console.log(`[STAFF CHARGE] Received 'pay-order' event for orderId: ${orderId} with method: ${method}`);
 
-        const store = getMyStore(); 
         if(store) { 
-            const orderId = typeof data === 'object' ? data.id : data;
-            const method = data.method || 'cash';
-            const stripeId = data.stripeId || null;
-            let issueReceipt = data.issueReceipt || false;
+            let issueReceipt = (isObj && data.issueReceipt) || false;
             const o = store.orders.find(x => x.id == orderId);
             
             if (o) {
+                if (method === 'card' && stripeId) {
+                    const verification = await verifyStripePaymentIntent(stripeId, store);
+                    if (!verification.ok) {
+                        socket.emit('payment-error', { id: orderId, stripeId: stripeId, error: verification.error });
+                        return;
+                    }
+                }
                 if (store.settings.einvoicing && store.settings.einvoicing.enabled) {
                     issueReceipt = true;
                 }
@@ -444,6 +597,14 @@ module.exports = function(socket, context, getMyStore) {
                     o.text += '\n[🧾 ΑΠΟΔΕΙΞΗ]';
                     o.aadeQr = "https://www1.aade.gr/tarl/myDATA/timologio/qrcode?mark=mock";
                 }
+                o.structured = Logic.buildOrderStructuredData(o, {
+                    payment: {
+                        paid: true,
+                        method: method === 'card' ? 'card' : 'cash',
+                        source: 'staff',
+                        stripePaymentIntentId: (stripeId && String(stripeId).startsWith('pi_')) ? String(stripeId) : null
+                    }
+                });
                 Logic.updateStoreStats(store, o);
                 store.orders = store.orders.filter(x => x.id != orderId);
                 Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
@@ -454,63 +615,63 @@ module.exports = function(socket, context, getMyStore) {
 
     socket.on('treat-order', (data) => {
         const store = getMyStore();
-        if (store) {
-            const o = store.orders.find(x => x.id == data.id);
-            if (o) {
-                const lines = o.text.split('\n');
-                let treatedItems = [];
-                const treatLine = (line) => {
-                    if (line.includes('(KERASMA)')) return line;
-                    const lastColonIndex = line.lastIndexOf(':');
-                    if (lastColonIndex !== -1) {
-                        const before = line.substring(0, lastColonIndex);
-                        const after = line.substring(lastColonIndex + 1);
-                        if (/^\d/.test(after.trim())) {
-                            const price = parseFloat(after) || 0;
-                            if (price > 0) treatedItems.push({ name: before.trim(), price: price });
-                            return `${before}:0 (KERASMA)`;
-                        }
-                    }
-                    return line;
-                };
-                
-                if (data.type === 'full') {
-                    o.text = lines.map(treatLine).join('\n');
-                } else if (data.type === 'partial' && typeof data.index === 'number') {
-                    if (lines[data.index]) {
-                        lines[data.index] = treatLine(lines[data.index]);
-                        o.text = lines.join('\n');
+        if (!store || !data || !Logic.isStaffRole(socket.role)) return;
+        const o = store.orders.find(x => x.id == data.id);
+        if (o) {
+            const lines = o.text.split('\n');
+            let treatedItems = [];
+            const treatLine = (line) => {
+                if (line.includes('(KERASMA)')) return line;
+                const lastColonIndex = line.lastIndexOf(':');
+                if (lastColonIndex !== -1) {
+                    const before = line.substring(0, lastColonIndex);
+                    const after = line.substring(lastColonIndex + 1);
+                    if (/^\d/.test(after.trim())) {
+                        const price = parseFloat(after) || 0;
+                        if (price > 0) treatedItems.push({ name: before.trim(), price: price });
+                        return `${before}:0 (KERASMA)`;
                     }
                 }
-                if (treatedItems.length > 0) {
-                    Logic.logTreatStats(store, socket.username, treatedItems);
+                return line;
+            };
+            
+            if (data.type === 'full') {
+                o.text = lines.map(treatLine).join('\n');
+            } else if (data.type === 'partial' && typeof data.index === 'number') {
+                if (lines[data.index]) {
+                    lines[data.index] = treatLine(lines[data.index]);
+                    o.text = lines.join('\n');
                 }
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
             }
+            if (treatedItems.length > 0) {
+                Logic.logTreatStats(store, socket.username, treatedItems);
+            }
+            o.structured = Logic.buildOrderStructuredData(o);
+            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         }
     });
 
     socket.on('pay-partial', (data) => { 
         const store = getMyStore(); 
-        if(store){ 
-            const o = store.orders.find(x => x.id == data.id); 
-            if(o){ 
-                let lines = o.text.split('\n'); 
-                if(lines[data.index]) { 
-                    let line = lines[data.index];
-                    const clean = line.replace(/ ✅ 💶| ✅ 💳| ✅/g, '');
-                    let newTag = '';
-                    if (data.method === 'cash') {
-                        if (!line.includes('✅ 💶')) newTag = ' ✅ 💶';
-                    } else if (data.method === 'card') {
-                        if (!line.includes('✅ 💳')) newTag = ' ✅ 💳';
-                    } else {
-                        if (!line.includes('✅')) newTag = ' ✅';
-                    }
-                    lines[data.index] = clean + newTag;
-                    o.text = lines.join('\n'); 
-                    Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db); 
-                } 
+        if (!store || !data || !Logic.isStaffRole(socket.role)) return;
+        const o = store.orders.find(x => x.id == data.id); 
+        if(o){ 
+            let lines = o.text.split('\n'); 
+            if(lines[data.index]) { 
+                let line = lines[data.index];
+                const clean = line.replace(/ ✅ 💶| ✅ 💳| ✅/g, '');
+                let newTag = '';
+                if (data.method === 'cash') {
+                    if (!line.includes('✅ 💶')) newTag = ' ✅ 💶';
+                } else if (data.method === 'card') {
+                    if (!line.includes('✅ 💳')) newTag = ' ✅ 💳';
+                } else {
+                    if (!line.includes('✅')) newTag = ' ✅';
+                }
+                lines[data.index] = clean + newTag;
+                o.text = lines.join('\n'); 
+                o.structured = Logic.buildOrderStructuredData(o);
+                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db); 
             } 
         } 
     });

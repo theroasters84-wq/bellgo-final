@@ -9,7 +9,7 @@ let notificationInterval;
 /* -----------------------------------------------------------
    2. CONFIGURATION & CACHE (V0.8)
 ----------------------------------------------------------- */
-const CACHE_NAME = 'bellgo-v0.7';
+const CACHE_NAME = 'bellgo-v0.8';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -28,7 +28,7 @@ const ASSETS_TO_CACHE = [
   '/order.js',
   '/premium.js',
   '/player.js',
-  '/firebase-config.js',
+  '/config.js',
   '/admin.png',
   '/shop.png',
   '/staff.png',

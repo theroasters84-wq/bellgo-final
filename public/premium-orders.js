@@ -418,7 +418,8 @@ export const OrdersUI = {
 
             if (existingOrder) {
                 if (covers > 0 && App.coverPrice > 0) {
-                    finalBody += `\n${covers} ΚΟΥΒΕΡ:${(covers * App.coverPrice).toFixed(2)}`;
+                    // ✅ FIX: Μοναδιαία τιμή κουβέρ ώστε να μην πολλαπλασιάζεται διπλά (covers * covers * coverPrice)
+                    finalBody += `\n${covers} ΚΟΥΒΕΡ:${App.coverPrice.toFixed(2)}`;
                 }
                 window.socket.emit('add-items', { id: existingOrder.id, items: finalBody });
                 alert(`Προστέθηκε στο Τραπέζι ${table}!`);
@@ -434,7 +435,8 @@ export const OrdersUI = {
             if (covers > 0) {
                 header += ` [AT: ${covers}]`;
                 if (App.coverPrice > 0) {
-                    finalBody += `\n${covers} ΚΟΥΒΕΡ:${(covers * App.coverPrice).toFixed(2)}`;
+                    // ✅ FIX: Μοναδιαία τιμή κουβέρ ώστε να μην πολλαπλασιάζεται διπλά
+                    finalBody += `\n${covers} ΚΟΥΒΕΡ:${App.coverPrice.toFixed(2)}`;
                 }
             }
             const payIcon = payMethod.includes('ΚΑΡΤΑ') ? '💳' : '💵';

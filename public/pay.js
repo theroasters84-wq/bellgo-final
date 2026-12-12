@@ -162,6 +162,40 @@ export const PaySystem = {
     triggerSoftPosPayment: (amount, context) => {
         const s = window.App ? window.App.softPosSettings : null;
         if (!s || !s.enabled) return alert("Το SoftPOS δεν είναι ενεργοποιημένο.");
+
+        // ✅ FIX: Αποθήκευση εκκρεμούς παραγγελίας PASO / CashReg πριν την έξοδο για SoftPOS (ώστε να μην χαθεί στο reload)
+        try {
+            const existingPendingRaw = localStorage.getItem('bellgo_pending_softpos');
+            let existingPending = null;
+            if (existingPendingRaw) {
+                try { existingPending = JSON.parse(existingPendingRaw); } catch(e) {}
+            }
+            const hasFreshMatching = existingPending && existingPending.context === context && (Date.now() - (existingPending.timestamp || 0)) < 15000;
+            if (!hasFreshMatching) {
+                if (context === 'paso' && window.App && window.App.tempPasoText) {
+                    localStorage.setItem('bellgo_pending_softpos', JSON.stringify({
+                        context: 'paso',
+                        text: window.App.tempPasoText,
+                        total: parseFloat(amount) || 0,
+                        issueReceipt: !!(window.App && window.App.einvoicingEnabled),
+                        timestamp: Date.now()
+                    }));
+                } else if (context === 'cashreg' && window.Apodiksh && Array.isArray(window.Apodiksh.cashRegItems)) {
+                    let orderText = `[ΤΑΜΕΙΑΚΗ 📠]\n💳 ΚΑΡΤΑ\n---\n`;
+                    window.Apodiksh.cashRegItems.forEach(item => { orderText += `${item.name}: ${item.price.toFixed(2)}\n`; });
+                    orderText += `✅ PAID`;
+                    localStorage.setItem('bellgo_pending_softpos', JSON.stringify({
+                        context: 'cashreg',
+                        text: orderText,
+                        total: parseFloat(amount) || 0,
+                        issueReceipt: true,
+                        source: 'Admin (Ταμείο)',
+                        timestamp: Date.now()
+                    }));
+                }
+            }
+        } catch(e) { console.warn('Could not persist pending SoftPOS order:', e); }
+
         const returnUrl = window.location.origin + window.location.pathname + `?softpos_status=success&amount=${amount}&context=${context}`;
         
         const amountCents = (amount * 100).toFixed(0);
@@ -218,16 +252,117 @@ export const PaySystem = {
     checkSoftPosReturn: () => {
         const params = new URLSearchParams(window.location.search);
         const status = params.get('softpos_status');
+
+        const dispatchAfterJoin = (fn) => {
+            let executed = false;
+            const runOnce = () => {
+                if (executed) return;
+                executed = true;
+                fn();
+            };
+            const waitAndRun = () => {
+                if (window.socket && window.socket.connected) {
+                    // Αναμονή για ολοκλήρωση join-store (orders-update) με ασφαλές timeout fallback
+                    window.socket.once('orders-update', runOnce);
+                    setTimeout(runOnce, 900);
+                } else if (window.socket) {
+                    window.socket.once('connect', () => {
+                        window.socket.once('orders-update', runOnce);
+                        setTimeout(runOnce, 900);
+                    });
+                } else {
+                    setTimeout(waitAndRun, 300);
+                }
+            };
+            waitAndRun();
+        };
+
         if (status === 'success') {
             const amount = params.get('amount');
             const context = params.get('context');
+            let pending = null;
+            try {
+                const raw = localStorage.getItem('bellgo_pending_softpos');
+                if (raw) pending = JSON.parse(raw);
+                localStorage.removeItem('bellgo_pending_softpos');
+            } catch(e) {}
+
             const audio = new Audio('/alert.mp3'); audio.play().catch(e=>{});
             alert(`✅ Η πληρωμή ${amount}€ ολοκληρώθηκε!`);
-            if (context && context !== 'paso' && context !== 'cashreg' && window.socket) {
-                window.socket.emit('pay-order', { id: context, method: 'card' });
+
+            if (context === 'paso') {
+                const parsedAmount = parseFloat(amount) || 0;
+                const orderText = (pending && pending.context === 'paso' && pending.text)
+                    ? pending.text
+                    : `1 PASO (SoftPOS):${parsedAmount.toFixed(2)}`;
+                const orderTotal = (pending && pending.context === 'paso' && !isNaN(parseFloat(pending.total)))
+                    ? parseFloat(pending.total)
+                    : parsedAmount;
+                const issueReceipt = (pending && pending.context === 'paso')
+                    ? !!pending.issueReceipt
+                    : !!(window.App && window.App.einvoicingEnabled);
+                const pasoId = Date.now();
+
+                dispatchAfterJoin(() => {
+                    if (!window.socket) return;
+                    window.socket.emit('quick-order', {
+                        id: pasoId,
+                        text: orderText,
+                        total: orderTotal,
+                        method: 'card',
+                        issueReceipt: issueReceipt
+                    });
+                    const modal = document.getElementById('pasoCheckoutModal');
+                    if (modal) modal.style.display = 'none';
+                    const sidebarTxt = document.getElementById('sidebarOrderText');
+                    if (sidebarTxt) sidebarTxt.value = '';
+                    if (window.App && window.App.calcSidebarTotal) window.App.calcSidebarTotal();
+                    if (window.App && window.App.rewardSettings && window.App.rewardSettings.enabled) {
+                        const mode = window.App.rewardSettings.mode || 'manual';
+                        if (mode === 'all' || mode === 'paso') {
+                            setTimeout(() => {
+                                if (!window.App.printerEnabled || confirm("🎁 Εμφάνιση QR Επιβράβευσης;")) {
+                                    window.App.openRewardQr(pasoId);
+                                }
+                            }, 500);
+                        }
+                    }
+                });
+            } else if (context === 'cashreg') {
+                const parsedAmount = parseFloat(amount) || 0;
+                const orderText = (pending && pending.context === 'cashreg' && pending.text)
+                    ? pending.text
+                    : `[ΤΑΜΕΙΑΚΗ 📠]\n💳 ΚΑΡΤΑ\n---\n1 ΤΑΜΕΙΑΚΗ (SoftPOS):${parsedAmount.toFixed(2)}\n✅ PAID`;
+                const orderTotal = (pending && pending.context === 'cashreg' && !isNaN(parseFloat(pending.total)))
+                    ? parseFloat(pending.total)
+                    : parsedAmount;
+                const source = (pending && pending.context === 'cashreg' && pending.source)
+                    ? pending.source
+                    : 'Admin (Ταμείο)';
+
+                dispatchAfterJoin(() => {
+                    if (!window.socket) return;
+                    window.socket.emit('quick-order', {
+                        id: Date.now(),
+                        text: orderText,
+                        total: orderTotal,
+                        method: 'card',
+                        issueReceipt: true,
+                        source: source
+                    });
+                    const modal = document.getElementById('cashRegisterModal');
+                    if (modal) modal.style.display = 'none';
+                });
+            } else if (context) {
+                dispatchAfterJoin(() => {
+                    if (window.socket) {
+                        window.socket.emit('pay-order', { id: context, method: 'card' });
+                    }
+                });
             }
             window.history.replaceState({}, document.title, window.location.pathname);
         } else if (status === 'cancel') {
+            try { localStorage.removeItem('bellgo_pending_softpos'); } catch(e) {}
             alert("❌ Ακυρώθηκε.");
             window.history.replaceState({}, document.title, window.location.pathname);
         }
@@ -271,6 +406,15 @@ export const PaySystem = {
         const text = window.App.tempPasoText;
         const total = calculateTotal(text);
         if (method === 'softpos') {
+            try {
+                localStorage.setItem('bellgo_pending_softpos', JSON.stringify({
+                    context: 'paso',
+                    text: text,
+                    total: total,
+                    issueReceipt: (type === 'receipt'),
+                    timestamp: Date.now()
+                }));
+            } catch(e) {}
             PaySystem.triggerSoftPosPayment(total, 'paso');
             return;
         }

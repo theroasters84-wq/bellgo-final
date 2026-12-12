@@ -42,7 +42,7 @@ window.addEventListener('beforeinstallprompt', (e) => {
     if(btnLogin) btnLogin.style.display = 'block';
     const btnHeader = document.getElementById('btnInstallHeader');
         const isTable = !!new URLSearchParams(window.location.search).get('table');
-        if(btnHeader && !isTable) btnHeader.style.display = 'block';
+        if(btnHeader && !isTable) btnHeader.style.display = 'inline-flex';
 });
 
 // iOS Detection
@@ -55,7 +55,7 @@ if (isIos() && !window.navigator.standalone) {
         if(btnLogin) btnLogin.style.display = 'block';
         const btnHeader = document.getElementById('btnInstallHeader');
             const isTable = !!new URLSearchParams(window.location.search).get('table');
-            if(btnHeader && !isTable) btnHeader.style.display = 'block';
+            if(btnHeader && !isTable) btnHeader.style.display = 'inline-flex';
 }
 
 const app = initializeApp(firebaseConfig);
@@ -189,13 +189,81 @@ let googleMapsUrl = "";
 let hasCheckedStripe = false; // ✅ Flag για να μην ελέγχουμε διπλά
 
 // --- I18N LOGIC (ΠΟΛΥΓΛΩΣΣΙΚΟΤΗΤΑ) ---
-const t = (key) => I18n.t(key);
+const t = (key) => {
+    const val = I18n.t(key);
+    return (val && val !== key) ? val : '';
+};
 
 
 window.App = {
     t: t, // ✅ Expose translation function
     tMenu: (text) => I18n.tMenu(text), // ✅ Expose menu translator
     existingOrderId: null, // ✅ Αποθήκευση ID για συμπλήρωση
+    cartItems: [], // ✅ Δομημένο καλάθι (ξεχωριστό από το textarea σημειώσεων)
+    menuStockMap: {}, // ✅ Χάρτης αποθέματος για έλεγχο από καλάθι/μενού
+    lastMenuData: null, // ✅ Κράτηση τελευταίου μενού για επανασχεδίαση κατά την αλλαγή γλώσσας
+
+    setLanguage: async (lang) => {
+        await I18n.setLanguage(lang);
+        App.updateAddressDisplay();
+        App.handleInput();
+        if (App.lastMenuData) App.renderMenu(App.lastMenuData);
+    },
+
+    updateAddressDisplay: () => {
+        const el = document.getElementById('displayAddress');
+        if (!el || !customerDetails) return;
+        if (isDineIn) {
+            el.innerText = `🍽️ ${t('table') || 'Τραπέζι'} ${window.tableNumber} (${customerDetails.covers || 1} ${t('people') || 'Άτομα'})`;
+        } else if (customerDetails.type === 'pickup') {
+            const pickupLabel = t('pickup_from_store') || 'Παραλαβή από το κατάστημα';
+            el.innerHTML = `<span class="address-badge-pickup"><span aria-hidden="true">🛍️</span><span data-i18n="pickup_from_store">${pickupLabel}</span></span>`;
+        } else {
+            const addrParts = [customerDetails.address, customerDetails.floor].filter(Boolean).join(', ');
+            el.innerText = `📍 ${addrParts}`;
+        }
+    },
+
+    parseCartEntry: (rawItem) => {
+        const str = String(rawItem || '').trim();
+        const lastColon = str.lastIndexOf(':');
+        if (lastColon !== -1) {
+            const possiblePrice = str.substring(lastColon + 1).trim();
+            if (/^\d+(?:[.,]\d+)?$/.test(possiblePrice)) {
+                const parsedPrice = parseFloat(possiblePrice.replace(',', '.'));
+                if (!isNaN(parsedPrice)) {
+                    return {
+                        rawItem: str,
+                        name: str.substring(0, lastColon).trim(),
+                        price: parsedPrice,
+                        hasPrice: true
+                    };
+                }
+            }
+        }
+        return { rawItem: str, name: str, price: null, hasPrice: false };
+    },
+
+    getInCartCount: (baseName) => {
+        return App.cartItems.reduce((sum, ci) => {
+            const ciBase = ci.name.replace(/\s*\(\+.*?\)$/, '').trim();
+            return (ciBase === baseName || ci.name === baseName) ? sum + ci.qty : sum;
+        }, 0);
+    },
+
+    buildOrderPayload: () => {
+        const itemLines = App.cartItems.map(ci => `${ci.qty} ${ci.rawItem}`);
+        const notesEl = document.getElementById('orderText');
+        const notesRaw = notesEl ? notesEl.value.trim() : '';
+        if (notesRaw) {
+            const notePrefix = t('note_prefix') || 'Σημείωση';
+            const noteLines = notesRaw.split('\n').map(l => l.trim()).filter(Boolean);
+            noteLines.forEach((nl, i) => {
+                itemLines.push(i === 0 ? `📝 ${notePrefix}: ${nl}` : `📝 ${nl}`);
+            });
+        }
+        return itemLines.join('\n').trim();
+    },
 
     // ✅ NEW: Όμορφο παράθυρο αντί για system alert
     showProductInfo: (desc) => {
@@ -312,7 +380,7 @@ window.App = {
             document.getElementById('detailsTitle').innerText = t('welcome') || 'Καλώς ήρθατε!';
             document.getElementById('deliveryFields').style.display = 'none';
             document.getElementById('dineInFields').style.display = 'block';
-            document.getElementById('tableDisplay').innerText = `${t('table')}: ${window.tableNumber}`;
+            document.getElementById('tableDisplay').innerText = `${t('table') || 'Τραπέζι'}: ${window.tableNumber}`;
         } else {
             // ✅ NEW: Ερώτηση για Παραγγελία ή Κράτηση (Μόνο στο Delivery)
             if (!choice) {
@@ -561,9 +629,8 @@ window.App = {
             document.getElementById('storeNameHeader').innerText = TARGET_STORE.split('@')[0].toUpperCase();
         }
         
-        // ✅ Εμφάνιση σωστής επικεφαλίδας (Τραπέζι ή Διεύθυνση)
+        // ✅ Εμφάνιση σωστής επικεφαλίδας (Τραπέζι ή Διεύθυνση / Παραλαβή)
         if (isDineIn) {
-             document.getElementById('displayAddress').innerText = `🍽️ ${t('table') || 'Τραπέζι'} ${window.tableNumber} (${customerDetails.covers} ${t('people') || 'Άτομα'})`;
              const btnMenuToggle = document.getElementById('btnCustomerMenuToggle');
              if (btnMenuToggle) btnMenuToggle.style.display = 'none';
              const editSpan = document.getElementById('editDetailsText');
@@ -571,9 +638,9 @@ window.App = {
              const btnInstallHeader = document.getElementById('btnInstallHeader');
              if (btnInstallHeader) btnInstallHeader.style.display = 'none';
              const btnCall = document.getElementById('btnCallWaiterAdmin');
-             if (btnCall) btnCall.style.display = 'inline-block';
+             if (btnCall) btnCall.style.display = 'inline-flex';
              const btnBill = document.getElementById('btnMyBill');
-             if (btnBill) btnBill.style.display = 'inline-block';
+             if (btnBill) btnBill.style.display = 'inline-flex';
 
              // ✅ Εμφάνιση Initial Modal για Τραπέζι
              const tableChoice = sessionStorage.getItem('bellgo_table_choice_made');
@@ -590,20 +657,15 @@ window.App = {
              }
         } else {
              const btnMenuToggle = document.getElementById('btnCustomerMenuToggle');
-             if (btnMenuToggle) btnMenuToggle.style.display = 'inline-block';
+             if (btnMenuToggle) btnMenuToggle.style.display = 'inline-flex';
              const editSpan = document.getElementById('editDetailsText');
              if (editSpan) { editSpan.setAttribute('data-i18n', 'change'); editSpan.innerText = t('change') || 'Αλλαγή'; }
              const btnCall = document.getElementById('btnCallWaiterAdmin');
              if (btnCall) btnCall.style.display = 'none';
              const btnBill = document.getElementById('btnMyBill');
-             if (btnBill) btnBill.style.display = 'inline-block'; // Το βλέπουν και στο Delivery
-             
-             if (customerDetails.type === 'pickup') {
-                 document.getElementById('displayAddress').innerText = `🛍️ ${t('pickup_from_store') || 'Παραλαβή από Κατάστημα'}`;
-             } else {
-                 document.getElementById('displayAddress').innerText = `📍 ${customerDetails.address}, ${customerDetails.floor}`;
-             }
+             if (btnBill) btnBill.style.display = 'inline-flex'; // Το βλέπουν και στο Delivery
         }
+        App.updateAddressDisplay();
 
         App.checkActiveOrderStorage();
         setInterval(App.checkActiveOrderStorage, 60000); // ✅ Check every minute to auto-hide old orders
@@ -681,41 +743,113 @@ window.App = {
         }
     },
 
-    // --- STRIPE RETURN HANDLER (MODIFIED) ---
-    checkStripeReturn: () => {
+    // --- STRIPE RETURN HANDLER (VERIFIED SERVER-SIDE) ---
+    checkStripeReturn: async () => {
         const urlP = new URLSearchParams(window.location.search);
         const status = urlP.get('payment_status');
-        const dataParam = urlP.get('data'); // ✅ ΝΕΟ: Ανάκτηση δεδομένων από το URL (για iOS PWA fix)
+        const sessionId = urlP.get('session_id');
+        const dataParam = urlP.get('data'); // ✅ Ανάκτηση δεδομένων από το URL (για iOS PWA fix)
+
+        const cleanPaymentUrl = () => {
+            const newParams = new URLSearchParams(window.location.search);
+            newParams.delete('payment_status');
+            newParams.delete('session_id');
+            newParams.delete('data');
+            const newSearch = newParams.toString();
+            const cleanUrl = window.location.pathname + (newSearch ? '?' + newSearch : '');
+            window.history.replaceState({}, document.title, cleanUrl);
+        };
 
         if (status === 'success') {
-            let itemsToSend = null;
-            
-            // 1. Πρώτα ελέγχουμε το URL (Ασφαλές για PWA -> Browser redirect)
-            if (dataParam) {
-                itemsToSend = decodeURIComponent(dataParam);
-            } 
-            // 2. Αν δεν υπάρχει στο URL, ελέγχουμε το LocalStorage (Fallback)
-            else {
-                const saved = localStorage.getItem('bellgo_temp_card_order');
-                if (saved) itemsToSend = JSON.parse(saved).items;
+            if (!sessionId) {
+                cleanPaymentUrl();
+                alert(t('payment_verify_error') || "⚠️ Δεν ήταν δυνατή η επιβεβαίωση της πληρωμής (λείπει το αναγνωριστικό συνεδρίας).");
+                return;
             }
 
-            if (itemsToSend) {
-                // ✅ SEND ORDER ONLY IF SOCKET IS CONNECTED
-                App.sendOrder(itemsToSend, '💳 ΚΑΡΤΑ (PAID) ✅');
-                localStorage.removeItem('bellgo_temp_card_order');
-                
-                alert(t('payment_success_msg') || "Η πληρωμή ολοκληρώθηκε και η παραγγελία εστάλη!\nΜπορείτε να επιστρέψετε στην εφαρμογή.");
-                
-                // Clear URL
-                const newParams = new URLSearchParams(window.location.search);
-                newParams.delete('payment_status');
-                newParams.delete('data');
-                const newSearch = newParams.toString();
-                const cleanUrl = window.location.pathname + (newSearch ? '?' + newSearch : '');
-                window.history.replaceState({}, document.title, cleanUrl);
+            try {
+                const forceLive = localStorage.getItem('use_live_backend') === 'true';
+                const isLocal = !window.location.hostname.includes('onrender.com');
+                const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
+
+                const verifyRes = await fetch(`${baseUrl}/verify-order-payment`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sessionId: sessionId, storeName: TARGET_STORE })
+                });
+                const verifyData = await verifyRes.json();
+
+                if (!verifyRes.ok || !verifyData || !verifyData.verified) {
+                    if (verifyData && verifyData.alreadyUsed) {
+                        localStorage.removeItem('bellgo_temp_card_order');
+                        cleanPaymentUrl();
+                        return;
+                    }
+                    cleanPaymentUrl();
+                    alert((t('payment_verify_error') || "⚠️ Η πληρωμή δεν επιβεβαιώθηκε: ") + ((verifyData && verifyData.error) || "Άγνωστο σφάλμα."));
+                    return;
+                }
+
+                if (verifyData.alreadyRecorded) {
+                    // ✅ Η παραγγελία έχει ήδη καταγραφεί server-side από το Stripe webhook — αποφυγή διπλής αποστολής
+                    const syncedId = verifyData.orderId || Date.now();
+                    const syncedText = verifyData.orderText || verifyData.items || '';
+                    if (!activeOrders.some(o => o.id == syncedId)) {
+                        activeOrders.push({
+                            id: syncedId,
+                            status: 'pending',
+                            timestamp: typeof syncedId === 'number' ? syncedId : Date.now(),
+                            text: syncedText
+                        });
+                        localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
+                    }
+                    localStorage.removeItem('bellgo_temp_card_order');
+                    App.cartItems = [];
+                    const notesEl = document.getElementById('orderText');
+                    if (notesEl) notesEl.value = '';
+                    App.handleInput();
+                    App.updateStatusUI(true);
+                    alert(t('payment_success_msg') || "Η πληρωμή ολοκληρώθηκε και η παραγγελία εστάλη!\nΜπορείτε να επιστρέψετε στην εφαρμογή.");
+                    cleanPaymentUrl();
+                    return;
+                }
+
+                let itemsToSend = null;
+                // 1. Προτιμούμε τα επιβεβαιωμένα είδη από τον Server
+                if (verifyData.items) {
+                    itemsToSend = verifyData.items;
+                }
+                // 2. Fallback από το URL (για iOS PWA -> Browser redirect)
+                else if (dataParam) {
+                    try { itemsToSend = decodeURIComponent(dataParam); } catch (e) { itemsToSend = dataParam; }
+                }
+                // 3. Fallback από LocalStorage
+                else {
+                    const saved = localStorage.getItem('bellgo_temp_card_order');
+                    if (saved) {
+                        try { itemsToSend = JSON.parse(saved).items; } catch (e) {}
+                    }
+                }
+
+                if (itemsToSend) {
+                    // ✅ SEND ORDER ONLY AFTER SERVER-SIDE STRIPE VERIFICATION
+                    App.sendOrder(itemsToSend, '💳 ΚΑΡΤΑ (PAID) ✅', {
+                        stripeSessionId: sessionId,
+                        stripePaymentIntentId: verifyData.paymentIntentId || null
+                    });
+                    localStorage.removeItem('bellgo_temp_card_order');
+                    alert(t('payment_success_msg') || "Η πληρωμή ολοκληρώθηκε και η παραγγελία εστάλη!\nΜπορείτε να επιστρέψετε στην εφαρμογή.");
+                } else {
+                    alert(t('payment_success_no_items') || "Η πληρωμή επιβεβαιώθηκε, αλλά δεν βρέθηκαν τα είδη της παραγγελίας στη συσκευή. Επικοινωνήστε με το κατάστημα.");
+                }
+                cleanPaymentUrl();
+            } catch (e) {
+                console.error("Stripe Verification Error:", e);
+                alert(t('server_connection_error') || "Σφάλμα σύνδεσης κατά την επιβεβαίωση της πληρωμής. Δοκιμάστε να ανανεώσετε τη σελίδα.");
             }
         } else if (status === 'cancel') {
+            localStorage.removeItem('bellgo_temp_card_order');
+            cleanPaymentUrl();
             alert(t('payment_cancelled_msg') || "Η πληρωμή ακυρώθηκε.");
         }
     },
@@ -746,6 +880,8 @@ window.App = {
 
     renderMenu: (data) => {
       try {
+        App.lastMenuData = data;
+        App.menuStockMap = {};
         const container = document.getElementById('menuContainer');
         container.innerHTML = '';
         
@@ -771,6 +907,9 @@ window.App = {
                     // ✅ FIX: Έλεγχος αν είναι αντικείμενο ή κείμενο
                     if (item && (typeof item === 'object' || item.trim())) {
                         const { name, price, desc, allergens, extras, useStock, stock, enabled } = parseItem(item);
+                        if (useStock) {
+                            App.menuStockMap[name] = { useStock: true, stock: parseInt(stock) || 0 };
+                        }
                         const isOutOfStock = useStock && stock <= 0;
                         const box = document.createElement('div');
                         box.className = 'item-box';
@@ -810,17 +949,9 @@ window.App = {
                                 if (isOutOfStock || !enabled) return;
                                 
                                 if (useStock) {
-                                    const txt = document.getElementById('orderText');
-                                    const lines = txt.value.split('\n');
-                                    let inCart = 0;
-                                    for (let l of lines) {
-                                        if (l.includes(name)) {
-                                            const m = l.match(/^(\d+)?\s*(.+)$/);
-                                            if (m && m[2].includes(name)) inCart += parseInt(m[1] || '1');
-                                        }
-                                    }
+                                    const inCart = App.getInCartCount(name);
                                     if (inCart >= stock) {
-                                        alert(I18n.t('stock_limit_reached') || `Έχετε ήδη προσθέσει το μέγιστο διαθέσιμο απόθεμα (${stock} τμχ) για αυτό το προϊόν!`);
+                                        alert(t('stock_limit_reached') || `Έχετε ήδη προσθέσει το μέγιστο διαθέσιμο απόθεμα (${stock} τμχ) για αυτό το προϊόν!`);
                                         return;
                                     }
                                 }
@@ -851,27 +982,55 @@ window.App = {
     },
 
     addToOrder: (item) => {
-        const txt = document.getElementById('orderText');
-        // txt.focus(); // Αφαιρέθηκε για να μην ανοίγει το πληκτρολόγιο στο iPhone
-        txt.classList.add('flash'); setTimeout(() => txt.classList.remove('flash'), 200);
-        let lines = txt.value.split('\n').filter(l => l.trim() !== '');
-        let found = false;
-        const { name } = parseItem(item);
-        for (let i = 0; i < lines.length; i++) {
-            if (lines[i].includes(name)) {
-                const match = lines[i].match(/^(\d+)?\s*(.+)$/);
-                if(match && match[2].includes(name)) {
-                        let currentQty = parseInt(match[1] || '1');
-                        lines[i] = `${currentQty + 1} ${item}`;
-                        found = true;
-                        break;
-                }
+        const parsed = App.parseCartEntry(item);
+        if (!parsed.rawItem) return;
+
+        const existing = App.cartItems.find(ci => ci.rawItem === parsed.rawItem);
+        if (existing) {
+            existing.qty += 1;
+        } else {
+            App.cartItems.push({ ...parsed, qty: 1 });
+        }
+
+        const cartEl = document.getElementById('visualCartContainer');
+        if (cartEl) {
+            cartEl.classList.add('flash');
+            setTimeout(() => cartEl.classList.remove('flash'), 200);
+            cartEl.scrollTop = cartEl.scrollHeight;
+        }
+        const panelHeader = document.querySelector('#orderPanel .panel-header-bar');
+        if (panelHeader) {
+            panelHeader.classList.add('flash');
+            setTimeout(() => panelHeader.classList.remove('flash'), 200);
+        }
+
+        App.handleInput();
+    },
+
+    updateCartQty: (index, delta) => {
+        const item = App.cartItems[index];
+        if (!item) return;
+        if (delta > 0) {
+            const baseName = item.name.replace(/\s*\(\+.*?\)$/, '').trim();
+            const stockInfo = App.menuStockMap[baseName];
+            if (stockInfo && stockInfo.useStock && App.getInCartCount(baseName) >= stockInfo.stock) {
+                alert(t('stock_limit_reached') || `Έχετε ήδη προσθέσει το μέγιστο διαθέσιμο απόθεμα (${stockInfo.stock} τμχ) για αυτό το προϊόν!`);
+                return;
+            }
+            item.qty += delta;
+        } else {
+            item.qty += delta;
+            if (item.qty <= 0) {
+                App.cartItems.splice(index, 1);
             }
         }
-        if (!found) lines.push(`1 ${item}`);
-        txt.value = lines.join('\n');
-        txt.scrollTop = txt.scrollHeight;
-        App.handleInput(); 
+        App.handleInput();
+    },
+
+    removeCartItem: (index) => {
+        if (index < 0 || index >= App.cartItems.length) return;
+        App.cartItems.splice(index, 1);
+        App.handleInput();
     },
 
     openItemOptionsModal: (name, basePrice, extras) => {
@@ -952,83 +1111,152 @@ window.App = {
         modal.style.display = 'flex';
     },
 
-    // ✅ NEW: Visual Cart for Customer
+    // ✅ NEW: Visual Cart for Customer (Clean product + price display, separate from customer notes)
     renderVisualCart: () => {
         const txt = document.getElementById('orderText');
-        if (!txt) return;
         let container = document.getElementById('visualCartContainer');
-        if (!container) {
+        if (!container && txt) {
             container = document.createElement('div');
             container.id = 'visualCartContainer';
-                const p = document.getElementById('orderPanel');
-                const isExpanded = p && !p.classList.contains('minimized');
-                const maxH = isExpanded ? '60dvh' : '20dvh';
-                container.style.cssText = `display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; max-height: ${maxH}; overflow-y: auto; padding: 5px; width: 100%;`;
-            txt.parentNode.insertBefore(container, txt);
+            container.className = 'visual-cart-container';
+            const notesWrapper = txt.closest('.order-notes-wrapper') || txt;
+            notesWrapper.parentNode.insertBefore(container, notesWrapper);
         }
+        if (!container) return;
+
+        const p = document.getElementById('orderPanel');
+        const isExpanded = p && !p.classList.contains('minimized');
+        container.style.maxHeight = isExpanded ? '48dvh' : '22dvh';
 
         container.innerHTML = '';
-        const lines = txt.value.split('\n');
-        let hasItems = false;
-        
-        lines.forEach((line, idx) => {
-            if (!line.trim()) return;
-            hasItems = true;
-            const div = document.createElement('div');
-            div.style.cssText = "display:flex; justify-content:space-between; align-items:center; background:#ffffff; padding:8px; border:1px solid #e5e7eb; border-radius:8px; box-shadow:0 1px 2px rgba(0,0,0,0.05);";
-            
-            const textSpan = document.createElement('span');
-            textSpan.style.cssText = "flex:1; font-size:14px; color:#1f2937; font-weight:500; word-break: break-word;";
-            textSpan.innerText = line;
 
-            const btnX = document.createElement('button');
-            btnX.innerText = "✖";
-            btnX.title = "Διαγραφή";
-            btnX.style.cssText = "background:#EF4444; color:white; border:none; border-radius:8px; width:30px; height:30px; cursor:pointer; margin-left:10px; font-size:14px; font-weight:bold; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 4px rgba(239,68,68,0.3); transition:0.2s; flex-shrink:0;";
-            btnX.onclick = (e) => {
-                e.preventDefault();
-                const currentLines = txt.value.split('\n');
-                currentLines.splice(idx, 1);
-                txt.value = currentLines.join('\n');
-                App.handleInput();
-            };
-
-            div.appendChild(textSpan);
-            div.appendChild(btnX);
-            container.appendChild(div);
-        });
-        
-        if (hasItems) {
-            container.style.display = 'flex';
-            txt.placeholder = App.t('add_note') || '+ Προσθήκη Σημείωσης...';
+        if (App.cartItems.length === 0) {
+            if (isExpanded) {
+                container.style.display = 'flex';
+                const emptyDiv = document.createElement('div');
+                emptyDiv.className = 'cart-empty-state';
+                emptyDiv.innerText = t('cart_empty_hint') || 'Επιλέξτε προϊόντα από τον κατάλογο παραπάνω.';
+                container.appendChild(emptyDiv);
+            } else {
+                container.style.display = 'none';
+            }
         } else {
-            container.style.display = 'none'; // Hide container if empty
-            txt.placeholder = App.t('products') || 'Προϊόντα...';
+            container.style.display = 'flex';
+            App.cartItems.forEach((item, idx) => {
+                const div = document.createElement('div');
+                div.className = 'cart-item-row';
+
+                // Διαχωρισμός βασικού ονόματος και extras (+ ...) για καθαρή εμφάνιση
+                const extrasMatch = item.name.match(/^(.+?)\s+\(\+\s*(.+?)\)$/);
+                const baseName = extrasMatch ? extrasMatch[1].trim() : item.name;
+                const extrasText = extrasMatch ? extrasMatch[2].trim() : '';
+
+                const infoDiv = document.createElement('div');
+                infoDiv.className = 'cart-item-info';
+
+                const nameSpan = document.createElement('span');
+                nameSpan.className = 'cart-item-name';
+                nameSpan.innerText = I18n.tMenu(baseName);
+                infoDiv.appendChild(nameSpan);
+
+                if (extrasText) {
+                    const extrasSpan = document.createElement('span');
+                    extrasSpan.className = 'cart-item-extras';
+                    extrasSpan.innerText = `+ ${I18n.tMenu(extrasText)}`;
+                    infoDiv.appendChild(extrasSpan);
+                }
+
+                const controlsDiv = document.createElement('div');
+                controlsDiv.className = 'cart-item-controls';
+
+                // Quantity Stepper (- / qty / +)
+                const stepper = document.createElement('div');
+                stepper.className = 'cart-qty-stepper';
+
+                const btnMinus = document.createElement('button');
+                btnMinus.type = 'button';
+                btnMinus.className = 'cart-qty-btn';
+                btnMinus.innerText = '−';
+                btnMinus.title = t('decrease_qty') || 'Μείωση ποσότητας';
+                btnMinus.setAttribute('aria-label', btnMinus.title);
+                btnMinus.onclick = (e) => {
+                    e.preventDefault();
+                    App.updateCartQty(idx, -1);
+                };
+
+                const qtySpan = document.createElement('span');
+                qtySpan.className = 'cart-qty-value';
+                qtySpan.innerText = String(item.qty);
+
+                const btnPlus = document.createElement('button');
+                btnPlus.type = 'button';
+                btnPlus.className = 'cart-qty-btn';
+                btnPlus.innerText = '+';
+                btnPlus.title = t('increase_qty') || 'Αύξηση ποσότητας';
+                btnPlus.setAttribute('aria-label', btnPlus.title);
+                btnPlus.onclick = (e) => {
+                    e.preventDefault();
+                    App.updateCartQty(idx, 1);
+                };
+
+                stepper.appendChild(btnMinus);
+                stepper.appendChild(qtySpan);
+                stepper.appendChild(btnPlus);
+                controlsDiv.appendChild(stepper);
+
+                if (item.hasPrice && item.price !== null) {
+                    const priceCol = document.createElement('div');
+                    priceCol.className = 'cart-item-price-col';
+
+                    const lineTotalSpan = document.createElement('span');
+                    lineTotalSpan.className = 'cart-item-price';
+                    lineTotalSpan.innerText = `${(item.qty * item.price).toFixed(2)}€`;
+                    priceCol.appendChild(lineTotalSpan);
+
+                    if (item.qty > 1) {
+                        const unitSpan = document.createElement('span');
+                        unitSpan.className = 'cart-item-unit-price';
+                        unitSpan.innerText = `(${item.price.toFixed(2)}€)`;
+                        priceCol.appendChild(unitSpan);
+                    }
+                    controlsDiv.appendChild(priceCol);
+                }
+
+                const btnX = document.createElement('button');
+                btnX.type = 'button';
+                btnX.className = 'cart-item-remove';
+                btnX.innerText = '✖';
+                btnX.title = t('remove_item') || 'Αφαίρεση προϊόντος';
+                btnX.setAttribute('aria-label', btnX.title);
+                btnX.onclick = (e) => {
+                    e.preventDefault();
+                    App.removeCartItem(idx);
+                };
+                controlsDiv.appendChild(btnX);
+
+                div.appendChild(infoDiv);
+                div.appendChild(controlsDiv);
+                container.appendChild(div);
+            });
+        }
+
+        if (txt) {
+            txt.placeholder = t('order_notes_placeholder') || 'Π.χ. χωρίς κρεμμύδι, μέτριο, χτυπήστε κουδούνι...';
         }
     },
 
     handleInput: () => {
-        const text = document.getElementById('orderText').value.trim();
-        const lines = text.split('\n');
-        let validForCard = true;
+        let validForCard = App.cartItems.length > 0;
         let total = 0;
         let totalItems = 0;
-        if (text.length === 0) validForCard = false;
 
-        for (const line of lines) {
-            if (!line.trim()) continue;
-            let qty = 1; let rest = line;
-            const qtyMatch = line.match(/^(\d+)\s+(.*)/);
-            if(qtyMatch) { qty = parseInt(qtyMatch[1]); rest = qtyMatch[2]; }
-            
-            totalItems += qty;
-
-            if(rest.includes(':')) {
-                const parts = rest.split(':');
-                const priceVal = parseFloat(parts[parts.length-1]);
-                if(!isNaN(priceVal)) { total += qty * priceVal; } 
-                else { validForCard = false; }
-            } else { validForCard = false; }
+        for (const item of App.cartItems) {
+            totalItems += item.qty;
+            if (item.hasPrice && item.price !== null && !isNaN(item.price)) {
+                total += item.qty * item.price;
+            } else {
+                validForCard = false;
+            }
         }
         
         // ✅ ΕΛΕΓΧΟΣ BADGE (ΣΗΜΑΤΑΚΙ)
@@ -1042,21 +1270,23 @@ window.App = {
             }
         }
 
-        document.getElementById('liveTotal').innerText = `${t('total')}: ${total.toFixed(2)}€`;
+        document.getElementById('liveTotal').innerText = `${t('total') || 'ΣΥΝΟΛΟ'}: ${total.toFixed(2)}€`;
         const btnCard = document.getElementById('payCard');
-        if (validForCard && total > 0 && storeHasStripe) {
-            btnCard.disabled = false;
-            btnCard.innerHTML = t('card') || '💳 ΚΑΡΤΑ';
-        } else {
-            btnCard.disabled = true;
-            if (!storeHasStripe) {
-                btnCard.innerHTML = t('card_inactive') || '💳 ΚΑΡΤΑ (ΕΛΑΧΙΣΤΗ)';
+        if (btnCard) {
+            if (validForCard && total > 0 && storeHasStripe) {
+                btnCard.disabled = false;
+                btnCard.innerHTML = `💳 ${t('card') || 'ΚΑΡΤΑ'}`;
             } else {
-                btnCard.innerHTML = t('card_unavailable') || '💳 ΜΗ ΔΙΑΘΕΣΙΜΗ';
+                btnCard.disabled = true;
+                if (!storeHasStripe) {
+                    btnCard.innerHTML = t('card_inactive') || '💳 ΚΑΡΤΑ (ΜΗ ΕΝΕΡΓΗ)';
+                } else {
+                    btnCard.innerHTML = t('card_unavailable') || '💳 ΜΗ ΔΙΑΘΕΣΙΜΗ';
+                }
             }
         }
 
-        // ✅ NEW: Render visual cart
+        // ✅ Render visual cart
         if (App.renderVisualCart) App.renderVisualCart();
 
         return total;
@@ -1167,7 +1397,7 @@ window.App = {
     },
 
     requestPayment: () => {
-        const items = document.getElementById('orderText').value.trim();
+        const items = App.buildOrderPayload();
         if (!items) return alert(t('empty_cart') || 'Το καλάθι είναι άδειο!');
         App.handleInput();
         document.getElementById('paymentOverlay').style.display = 'flex';
@@ -1192,13 +1422,26 @@ window.App = {
     },
 
     confirmPayment: (method) => {
-        const items = document.getElementById('orderText').value.trim();
+        const items = App.buildOrderPayload();
         if(method === '💳 ΚΑΡΤΑ') {
             App.payWithCard(items);
         } else {
             // ✅ FIX: Κλείσιμο παραθύρου ΠΡΙΝ την αποστολή για να μην κολλάει
             document.getElementById('paymentOverlay').style.display = 'none';
             App.sendOrder(items, method);
+        }
+    },
+
+    buildFullOrderText: (items, method) => {
+        if (!customerDetails) return '';
+        if (isDineIn) {
+            const payIcon = method.includes('ΚΑΡΤΑ') ? '💳' : '💵';
+            const header = `[ΤΡ: ${window.tableNumber} | AT: ${customerDetails.covers} | ${payIcon}]`;
+            return `${header}\n👤 ${customerDetails.name}\n${method}\n---\n${items}`;
+        } else if (customerDetails && customerDetails.type === 'pickup') {
+            return `[PICKUP 🛍️]\n👤 ${customerDetails.name}\n📞 ${customerDetails.phone}\n${method}\n---\n${items}`;
+        } else {
+            return `[DELIVERY 🛵]\n👤 ${customerDetails.name}\n📍 ${customerDetails.address}\n📮 T.K.: ${customerDetails.zip || '-'}\n🏢 ${customerDetails.floor}\n📞 ${customerDetails.phone}\n${method}\n---\n${items}`;
         }
     },
 
@@ -1216,15 +1459,31 @@ window.App = {
 
         localStorage.setItem('bellgo_temp_card_order', JSON.stringify({ items: items, amount: totalAmount }));
         const isNative = !!window.Capacitor || /Android.*wv/.test(window.navigator.userAgent); // ✅ Detect Native
+        const preparedOrderText = App.buildFullOrderText(items, '💳 ΚΑΡΤΑ (PAID) ✅');
+        const preparedOrderId = Date.now();
+        const preparedCustomerName = (customerDetails && customerDetails.name) ? customerDetails.name : 'Πελάτης';
+        const preparedOrderMode = isDineIn ? 'dinein' : ((customerDetails && customerDetails.type) || 'delivery');
         try {
             const forceLive = localStorage.getItem('use_live_backend') === 'true';
-            const isLocal = window.location.hostname !== 'bellgo.onrender.com';
-            const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo.onrender.com";
+            const isLocal = !window.location.hostname.includes('onrender.com');
+            const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
 
             const res = await fetch(`${baseUrl}/create-order-payment`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ amount: totalAmount, storeName: TARGET_STORE })
+                body: JSON.stringify({
+                    amount: totalAmount,
+                    storeName: TARGET_STORE,
+                    items: items,
+                    isNative: isNative,
+                    orderText: preparedOrderText,
+                    customerName: preparedCustomerName,
+                    orderMode: preparedOrderMode,
+                    table: isDineIn ? window.tableNumber : null,
+                    covers: (isDineIn && customerDetails) ? customerDetails.covers : null,
+                    existingOrderId: App.existingOrderId || null,
+                    orderId: preparedOrderId
+                })
             });
             const data = await res.json();
             if(data.url) { window.location.href = data.url; } 
@@ -1232,7 +1491,7 @@ window.App = {
         } catch(e) { alert(t('server_connection_error') || "Σφάλμα σύνδεσης με τον Server."); }
     },
 
-    sendOrder: (items, method) => {
+    sendOrder: (items, method, paymentMeta = null) => {
         // ✅ FIX: Safety Check for Customer Details
         if (!customerDetails) {
             alert(t('missing_customer_details_error') || "⚠️ Σφάλμα: Λείπουν τα στοιχεία πελάτη. Η σελίδα θα ανανεωθεί.");
@@ -1240,28 +1499,20 @@ window.App = {
             return;
         }
 
-        let fullText = "";
-        if (isDineIn) {
-            // ✅ Μορφή για Τραπέζι
-            const payIcon = method.includes('ΚΑΡΤΑ') ? '💳' : '💵';
-            const header = `[ΤΡ: ${window.tableNumber} | AT: ${customerDetails.covers} | ${payIcon}]`;
-            fullText = `${header}\n👤 ${customerDetails.name}\n${method}\n---\n${items}`;
-        } else if (customerDetails && customerDetails.type === 'pickup') {
-            // ✅ Μορφή για Pickup
-            fullText = `[PICKUP 🛍️]\n👤 ${customerDetails.name}\n📞 ${customerDetails.phone}\n${method}\n---\n${items}`;
-        } 
-        else {
-            // ✅ Μορφή για Delivery
-            fullText = `[DELIVERY 🛵]\n👤 ${customerDetails.name}\n📍 ${customerDetails.address}\n📮 T.K.: ${customerDetails.zip || '-'}\n🏢 ${customerDetails.floor}\n📞 ${customerDetails.phone}\n${method}\n---\n${items}`;
-        }
+        const fullText = App.buildFullOrderText(items, method);
 
         // ✅ LOGIC: Αν είναι συμπλήρωση, στέλνουμε add-items
         if (App.existingOrderId) {
-            window.socket.emit('add-items', { id: App.existingOrderId, items: items });
+            const addPayload = { id: App.existingOrderId, items: items };
+            if (paymentMeta && paymentMeta.stripeSessionId) {
+                addPayload.stripeSessionId = paymentMeta.stripeSessionId;
+            }
+            window.socket.emit('add-items', addPayload);
             // alert(t('order_sent') || 'Η παραγγελία εστάλη!'); // ✅ Αφαιρέθηκε το popup
             App.existingOrderId = null; // Reset
+            App.cartItems = [];
             document.getElementById('orderText').value = ''; 
-            document.getElementById('liveTotal').innerText = `${t('total')}: 0.00€`;
+            App.handleInput();
             return;
         }
 
@@ -1269,20 +1520,30 @@ window.App = {
         const newOrder = { id: Date.now(), status: 'pending', timestamp: Date.now(), text: fullText };
         activeOrders.push(newOrder);
         localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
-        window.socket.emit('new-order', { text: fullText, id: newOrder.id });
+        const orderPayload = { text: fullText, id: newOrder.id };
+        if (paymentMeta && paymentMeta.stripeSessionId) {
+            orderPayload.stripeSessionId = paymentMeta.stripeSessionId;
+        }
+        if (paymentMeta && paymentMeta.stripePaymentIntentId) {
+            orderPayload.stripePaymentIntentId = paymentMeta.stripePaymentIntentId;
+        }
+        window.socket.emit('new-order', orderPayload);
         App.updateStatusUI(true); 
+        App.cartItems = [];
         document.getElementById('orderText').value = ''; 
-        document.getElementById('liveTotal').innerText = `${t('total')}: 0.00€`;
+        App.handleInput();
     },
 
     minimizeStatus: () => { 
         document.getElementById('statusOverlay').style.height = '0';
         const btn = document.getElementById('btnStatusMini');
         if(btn) {
+            const headerEl = document.querySelector('.order-header') || document.querySelector('.header');
+            const headerH = headerEl ? Math.ceil(headerEl.getBoundingClientRect().height) : 70;
             btn.style.display = 'flex'; 
-            // ✅ FIX: Force Top-Left Position
+            // ✅ FIX: Force Top-Left Position below responsive header
             btn.style.position = 'fixed';
-            btn.style.top = '50px';
+            btn.style.top = `${headerH + 8}px`;
             btn.style.left = '10px';
             btn.style.right = 'auto';
             btn.style.bottom = 'auto';
@@ -1360,8 +1621,8 @@ window.App = {
         const miniText = document.getElementById('miniStatusText');
         if (miniText && activeOrders.length > 0) {
             const latest = activeOrders[0];
-            if (latest.status === 'ready') miniText.innerText = t('status_ready');
-            else if (latest.status === 'cooking') miniText.innerText = t('status_cooking');
+            if (latest.status === 'ready') miniText.innerText = t('status_ready') || 'Έτοιμο';
+            else if (latest.status === 'cooking') miniText.innerText = t('status_cooking') || 'Ετοιμάζεται';
             else if (latest.status === 'completed') miniText.innerText = "✅";
             else miniText.innerText = "...";
         } else if (miniText) {
@@ -1391,21 +1652,20 @@ window.App = {
     toggleOrderPanel: () => {
         const p = document.getElementById('orderPanel');
         const icon = document.getElementById('panelIcon');
+        const headerEl = document.querySelector('.order-header') || document.querySelector('.header');
+        const headerH = headerEl ? Math.ceil(headerEl.getBoundingClientRect().height) : 70;
         if(p.classList.contains('minimized')) {
             p.classList.remove('minimized');
             icon.style.transform = 'rotate(0deg)';
             icon.innerText = '▼';
-            p.style.height = 'calc(100dvh - 70px)';
-            const cart = document.getElementById('visualCartContainer');
-            if (cart) cart.style.maxHeight = '60dvh';
+            p.style.height = `calc(100dvh - ${headerH}px)`;
         } else {
             p.classList.add('minimized');
             icon.style.transform = 'rotate(180deg)';
             icon.innerText = '▲';
             p.style.height = '';
-            const cart = document.getElementById('visualCartContainer');
-            if (cart) cart.style.maxHeight = '20dvh';
         }
+        App.renderVisualCart();
     },
 
     // ✅ NEW: Εμφάνιση του Λογαριασμού Πελάτη
@@ -1571,4 +1831,6 @@ onAuthStateChanged(auth, (user) => {
 (async () => {
     const savedLang = localStorage.getItem('bellgo_lang') || 'el';
     await I18n.setLanguage(savedLang);
+    App.updateAddressDisplay();
+    App.handleInput();
 })();

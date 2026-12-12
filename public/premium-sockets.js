@@ -213,13 +213,11 @@ export function initPremiumSockets(App, userData) {
                 else { statusEl.innerText = "Μη συνδεδεμένο"; statusEl.style.color = "#aaa"; }
             }
 
-            // ✅ NEW: Admin Lock Password Logic (Subscription 5)
-            if (settings.adminPin !== undefined) {
-                App.adminPin = settings.adminPin;
-            }
-            if (settings.pin !== undefined) {
-                App.storePin = settings.pin;
-            }
+            // ✅ NEW: Admin Lock Password Logic (Server-side PIN verification - no plaintext PIN exposed)
+            App.hasAdminPin = Boolean(settings.hasAdminPin || settings.adminPin);
+            App.hasStorePin = Boolean(settings.hasPin || settings.pin);
+            App.adminPin = App.hasAdminPin;
+            App.storePin = App.hasStorePin;
             
             if (settings.warnOnBackground !== undefined) {
                 const isWarnEnabled = settings.warnOnBackground === true;
@@ -254,7 +252,26 @@ export function initPremiumSockets(App, userData) {
         }
     });
 
+    // ✅ Κεντρικός server-side έλεγχος PIN (συμβατός με scrypt hashing & rate limiting)
+    App.verifyPinWithServer = (pin, pinType = 'any', callback) => {
+        const storeEmail = (userData && userData.store) || (App.userData && App.userData.store) || null;
+        if (!storeEmail || !socket) {
+            if (callback) callback({ success: false, message: "Δεν υπάρχει σύνδεση με τον server." });
+            return;
+        }
+        const requestId = `pin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const onVerified = (res) => {
+            if (res && res.requestId !== undefined && res.requestId !== requestId) return;
+            socket.off('pin-verified', onVerified);
+            if (callback) callback(res || { success: false });
+        };
+        socket.on('pin-verified', onVerified);
+        socket.emit('verify-pin', { pin, email: storeEmail, pinType, requestId });
+    };
+
     socket.on('pin-success', () => { alert("Το PIN άλλαξε επιτυχώς!"); });
+    socket.on('pin-error', (data) => { if (data && data.error) alert("❌ " + data.error); });
+    socket.on('forgot-pin-response', (res) => { if (res && res.message) alert(res.message); });
     socket.on('chat-message', (data) => App.appendChat(data));
     
     socket.on('staff-list-update', (list) => {
