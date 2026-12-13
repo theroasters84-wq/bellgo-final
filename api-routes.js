@@ -384,13 +384,12 @@ module.exports = function(context) {
         const gift = (store.settings.reward && store.settings.reward.gift) || 'Καφές';
 
         if (store.rewards[phone] % target === 0) {
-            const now = new Date();
-            const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Europe/Athens' }); 
-            const [year, month, day] = dateStr.split('-');
-            const monthKey = `${year}-${month}`;
+            const { day, monthKey } = Logic.getAthensDateParts();
 
+            await Logic.ensureMonthStatsLoaded(storeName, store, monthKey, db, { source: 'claim-reward' });
             if (!store.stats) store.stats = {};
             if (!store.stats[monthKey]) store.stats[monthKey] = { orders: 0, turnover: 0, days: {} };
+            if (!store.stats[monthKey].days) store.stats[monthKey].days = {};
             
             if (!store.stats[monthKey].rewardsGiven) store.stats[monthKey].rewardsGiven = 0;
             store.stats[monthKey].rewardsGiven++;
@@ -398,6 +397,7 @@ module.exports = function(context) {
             if (!store.stats[monthKey].days[day]) store.stats[monthKey].days[day] = { orders: 0, turnover: 0 };
             if (!store.stats[monthKey].days[day].rewardsGiven) store.stats[monthKey].days[day].rewardsGiven = 0;
             store.stats[monthKey].days[day].rewardsGiven++;
+            Logic.dualWriteMonthlyStats(storeName, monthKey, store.stats[monthKey], db);
         }
         
         Logic.saveStoreToFirebase(storeName, db, storesData);

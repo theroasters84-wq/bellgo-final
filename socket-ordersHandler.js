@@ -163,7 +163,9 @@ module.exports = function(socket, context, getMyStore) {
                         return line;
                     });
                     if (treatedItems.length > 0) {
-                        Logic.logTreatStats(store, `${socket.username} (LATHOS)`, treatedItems);
+                        await Logic.ensureCurrentMonthStatsLoaded(socket.store, store, db, { source: 'new-order:lathos' });
+                        const treatMonthKey = Logic.logTreatStats(store, `${socket.username} (LATHOS)`, treatedItems);
+                        Logic.dualWriteMonthlyStats(socket.store, treatMonthKey, store.stats && store.stats[treatMonthKey], db);
                     }
                     orderText = newLines.join('\n');
                 }
@@ -430,7 +432,20 @@ module.exports = function(socket, context, getMyStore) {
             console.log(`[STAFF CHARGE] PASO: Staff charge is OFF for ${socket.store}`);
         }
 
-        Logic.updateStoreStats(store, tempOrder);
+        await Logic.ensureCurrentMonthStatsLoaded(socket.store, store, db, { source: 'quick-order' });
+        const statsMonthKey = Logic.updateStoreStats(store, tempOrder);
+        Logic.dualWriteOrderHistory(socket.store, tempOrder, db, {
+            closedBy: fromUser,
+            closeAction: 'quick-order',
+            paymentMethod: data.method === 'card' ? 'card' : 'cash',
+            chargedWallet: (store.settings && store.settings.staffCharge)
+                ? (data.method === 'card' ? 'BANK_CARD' : (socket.username || 'Admin'))
+                : null,
+            chargedAmount: (store.settings && store.settings.staffCharge)
+                ? (parseFloat(data.total || 0) || 0)
+                : null
+        });
+        Logic.dualWriteMonthlyStats(socket.store, statsMonthKey, store.stats && store.stats[statsMonthKey], db);
 
         reduceStock(store, tempOrder.text, 'QUICK-ORDER');
 
@@ -454,7 +469,8 @@ module.exports = function(socket, context, getMyStore) {
         }
     });
     
-    socket.on('charge-order-to-staff', (data) => {
+    socket.on('charge-order-to-staff', async (data) => {
+      try {
         const store = getMyStore();
         if (!store || !data) return;
         if (!Logic.isStaffRole(socket.role)) {
@@ -475,14 +491,26 @@ module.exports = function(socket, context, getMyStore) {
         }
         const o = store.orders.find(x => x.id == orderId);
         if (o) {
+            await Logic.ensureCurrentMonthStatsLoaded(socket.store, store, db, { source: 'charge-order-to-staff' });
             o.text += `\n✅ PAID (${method === 'card' ? '💳' : '💵'} ${staffName})`;
             o.structured = Logic.buildOrderStructuredData(o, {
                 payment: { paid: true, method: method === 'card' ? 'card' : 'cash', source: 'staff' }
             });
-            Logic.updateStoreStats(store, o);
+            const statsMonthKey = Logic.updateStoreStats(store, o);
+            Logic.dualWriteOrderHistory(socket.store, o, db, {
+                closedBy: socket.username || staffName || 'Admin',
+                closeAction: 'charge-order-to-staff',
+                paymentMethod: method === 'card' ? 'card' : 'cash',
+                chargedWallet: targetWallet,
+                chargedAmount: parseFloat(amount) || 0
+            });
+            Logic.dualWriteMonthlyStats(socket.store, statsMonthKey, store.stats && store.stats[statsMonthKey], db);
             store.orders = store.orders.filter(x => x.id != orderId);
         }
         Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+      } catch (e) {
+          console.error("❌ Charge Order To Staff Error:", e);
+      }
     });
 
     socket.on('ready-order', (id, silent = false) => {
@@ -605,7 +633,14 @@ module.exports = function(socket, context, getMyStore) {
                         stripePaymentIntentId: (stripeId && String(stripeId).startsWith('pi_')) ? String(stripeId) : null
                     }
                 });
-                Logic.updateStoreStats(store, o);
+                await Logic.ensureCurrentMonthStatsLoaded(socket.store, store, db, { source: 'pay-order' });
+                const statsMonthKey = Logic.updateStoreStats(store, o);
+                Logic.dualWriteOrderHistory(socket.store, o, db, {
+                    closedBy: socket.username || 'Admin',
+                    closeAction: 'pay-order',
+                    paymentMethod: method === 'card' ? 'card' : 'cash'
+                });
+                Logic.dualWriteMonthlyStats(socket.store, statsMonthKey, store.stats && store.stats[statsMonthKey], db);
                 store.orders = store.orders.filter(x => x.id != orderId);
                 Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
                 socket.emit('print-order', { text: o.text, aadeQr: o.aadeQr });
@@ -613,7 +648,8 @@ module.exports = function(socket, context, getMyStore) {
         } 
     });
 
-    socket.on('treat-order', (data) => {
+    socket.on('treat-order', async (data) => {
+      try {
         const store = getMyStore();
         if (!store || !data || !Logic.isStaffRole(socket.role)) return;
         const o = store.orders.find(x => x.id == data.id);
@@ -644,11 +680,16 @@ module.exports = function(socket, context, getMyStore) {
                 }
             }
             if (treatedItems.length > 0) {
-                Logic.logTreatStats(store, socket.username, treatedItems);
+                await Logic.ensureCurrentMonthStatsLoaded(socket.store, store, db, { source: 'treat-order' });
+                const treatMonthKey = Logic.logTreatStats(store, socket.username, treatedItems);
+                Logic.dualWriteMonthlyStats(socket.store, treatMonthKey, store.stats && store.stats[treatMonthKey], db);
             }
             o.structured = Logic.buildOrderStructuredData(o);
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         }
+      } catch (e) {
+          console.error("❌ Treat Order Error:", e);
+      }
     });
 
     socket.on('pay-partial', (data) => { 

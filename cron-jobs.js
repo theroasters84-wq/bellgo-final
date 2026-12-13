@@ -20,7 +20,9 @@ module.exports = function(context) {
                             io.to(storeName).emit('menu-update', store.menu); 
                             console.log(`🔄 Menu reset for ${storeName}`);
                         }
-                        Logic.sendDailyReport(store, transporter);
+                        Logic.sendDailyReport(store, transporter, { storeName, db }).catch(err => {
+                            console.error(`❌ Daily Report Error (${storeName}):`, err && err.message ? err.message : err);
+                        });
                         Logic.saveStoreToFirebase(storeName, db, storesData);
                     }
                 } 

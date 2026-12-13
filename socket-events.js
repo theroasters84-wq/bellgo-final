@@ -230,30 +230,40 @@ module.exports = function(context) {
             socket.emit('wallet-update', store.wallets || {});
         });
 
-        socket.on('save-expenses', (data) => {
+        socket.on('save-expenses', async (data) => {
+          try {
             const store = getMyStore();
             if (!store || !data || typeof data !== 'object') return;
             if (!Logic.isAdminRole(socket.role)) {
                 console.warn(`⛔ [AUTH] Blocked 'save-expenses' from non-admin (${socket.username || socket.id}, role=${socket.role}) for store ${socket.store}`);
                 return;
             }
-            const now = new Date();
-            const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Europe/Athens' });
-            const [year, month, day] = dateStr.split('-');
-            const monthKey = `${year}-${month}`;
+            const { day, monthKey } = Logic.getAthensDateParts();
+            await Logic.ensureMonthStatsLoaded(socket.store, store, monthKey, db, { source: 'save-expenses' });
             if (!store.stats) store.stats = {};
             if (!store.stats[monthKey]) store.stats[monthKey] = { orders: 0, turnover: 0, days: {} };
+            if (!store.stats[monthKey].days) store.stats[monthKey].days = {};
             if (!store.stats[monthKey].days[day]) store.stats[monthKey].days[day] = { orders: 0, turnover: 0 };
             store.stats[monthKey].days[day].expenses = { text: data.text, total: data.total, wages: data.wages, wagesList: data.wagesList || [] };
+            Logic.dualWriteMonthlyStats(socket.store, monthKey, store.stats[monthKey], db);
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+          } catch (e) {
+              console.error("❌ Save Expenses Error:", e);
+          }
         });
 
-        socket.on('get-stats', () => {
+        socket.on('get-stats', async () => {
             const store = getMyStore();
-            if (store && store.stats && Logic.isAdminRole(socket.role)) {
-                socket.emit('stats-data', store.stats);
-            } else {
+            if (!store || !Logic.isAdminRole(socket.role)) {
                 socket.emit('stats-data', {});
+                return;
+            }
+            try {
+                const statsPayload = await Logic.readMonthlyStatsMap(socket.store, store, db, { source: 'get-stats' });
+                socket.emit('stats-data', (statsPayload && typeof statsPayload === 'object') ? statsPayload : {});
+            } catch (err) {
+                console.warn(`⚠️ [DUAL-READ][get-stats] Fallback to legacy store.stats for store=${socket.store}:`, err && err.message ? err.message : err);
+                socket.emit('stats-data', (store && store.stats && typeof store.stats === 'object') ? store.stats : {});
             }
         });
 
