@@ -24,11 +24,15 @@ export function initDriverSockets(App, userData) {
             token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'),
             deviceId: devMeta.deviceId,
             platform: devMeta.platform,
-            isNative: !!window.Capacitor,
+            isNative: devMeta.isNative,
             isAndroid: devMeta.isAndroid,
             status: document.hidden ? 'background' : 'online'
         });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
+        if (App && typeof App.syncPushToken === 'function') {
+            App.syncPushToken({ silent: true });
+        }
 
         // ✅ NEW: Handle SoftPOS Completion after reload
         if (App.pendingSoftPosCompletion) {
@@ -48,14 +52,21 @@ export function initDriverSockets(App, userData) {
 
     if (socket.connected) {
         const devMeta = PushNotifications.getDeviceMeta();
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role || 'driver', token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role || 'driver', token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
     socket.on('disconnect', () => { document.getElementById('connDot').style.background = 'red'; });
 
     socket.on('duty-status-update', (data) => {
         ShiftDuty.applyServerState(data);
+    });
+
+    socket.on('token-refresh-required', (payload) => {
+        if (App && typeof App.handleTokenRefreshRequired === 'function') {
+            App.handleTokenRefreshRequired(payload);
+        }
     });
 
     socket.on('orders-update', (orders) => {
@@ -71,7 +82,7 @@ export function initDriverSockets(App, userData) {
         }
     });
 
-    socket.on('force-logout', () => App.logout());
+    socket.on('force-logout', () => App.logout(true));
     socket.on('chat-message', (data) => App.appendChat(data)); // ✅ NEW: Chat Listener
 
     // ✅ NEW: Listen for Settings (Name & SoftPOS)
@@ -137,6 +148,11 @@ export function initDriverSockets(App, userData) {
     socket.on('ring-bell', (data) => {
         socket.emit('alarm-received'); // ✅ Emit received
 
+        if (App && typeof App.handleIncomingAlarm === 'function') {
+            App.handleIncomingAlarm(data || {});
+            return;
+        }
+
         // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
         if(window.AudioEngine) {
             const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
@@ -186,6 +202,7 @@ export function initDriverSockets(App, userData) {
         const fakeLock = document.getElementById('fakeLockOverlay');
         const overlay = document.getElementById('alarmOverlay');
         if (overlay && fakeLock && fakeLock.style.display === 'flex') {
+            overlay.style.display = 'flex';
             const text = document.getElementById('alarmText');
             if (text && data && data.source) text.innerText = data.source;
         }
@@ -193,6 +210,8 @@ export function initDriverSockets(App, userData) {
 
     socket.on('stop-bell', () => {
         if(window.AudioEngine) window.AudioEngine.stopAlarm();
+        const overlay = document.getElementById('alarmOverlay');
+        if (overlay) overlay.style.display = 'none';
         const bell = document.getElementById('driverBellBtn');
         if(bell) {
             bell.style.display = 'none';

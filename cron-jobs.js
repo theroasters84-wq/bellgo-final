@@ -63,12 +63,19 @@ module.exports = function(context) {
                             Object.values(activeUsers).filter(u => u.store === storeName && u.role === 'admin').forEach(u => {
                                 const duty = Logic.evaluateUserDutyState(store, u.username, u, now);
                                 if (!duty.canReceiveBroadcastPush) return;
-                                u.isRinging = true;
-                                u.ringStartTime = now;
-                                u.alarmReceived = false;
-                                u.alarmFailed = false;
-                                u.ringSource = "ΚΡΑΤΗΣΗ";
-                                u.ringLocation = "Σε 1 ώρα";
+                                Logic.hydrateRingingStaffUser(activeUsers, {
+                                    storeName,
+                                    store,
+                                    username: u.username,
+                                    role: 'admin',
+                                    source: "ΚΡΑΤΗΣΗ",
+                                    location: "Σε 1 ώρα",
+                                    ringTitle: title,
+                                    ringBody: body,
+                                    isDirect: false,
+                                    force: false,
+                                    now
+                                });
                                 staffListChanged = true;
                                 Logic.emitToUserSockets(io, u, 'ring-bell', { source: "ΚΡΑΤΗΣΗ", location: "Σε 1 ώρα" });
                             });
@@ -84,13 +91,34 @@ module.exports = function(context) {
                                     });
                                     if (targets.length === 0) return;
                                     const key = `${storeName}_${username}`;
+                                    if (!activeUsers[key] || !activeUsers[key].isRinging) {
+                                        const hydrated = Logic.hydrateRingingStaffUser(activeUsers, {
+                                            storeName,
+                                            store,
+                                            username,
+                                            role: 'admin',
+                                            targets,
+                                            source: "ΚΡΑΤΗΣΗ",
+                                            location: "Σε 1 ώρα",
+                                            ringTitle: title,
+                                            ringBody: body,
+                                            isDirect: false,
+                                            force: false,
+                                            now
+                                        });
+                                        if (hydrated) staffListChanged = true;
+                                    }
                                     if (activeUsers[key]) {
                                         activeUsers[key].lastPushTime = now;
                                         if (!activeUsers[key].deviceLastPushTime) activeUsers[key].deviceLastPushTime = {};
+                                        if (!activeUsers[key].deviceRetryCount) activeUsers[key].deviceRetryCount = {};
                                     }
                                     targets.forEach((pushTarget) => {
                                         if (pushTarget.session) pushTarget.session.lastPushTime = now;
-                                        if (activeUsers[key] && pushTarget.deviceKey) activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                                        if (activeUsers[key] && pushTarget.deviceKey) {
+                                            activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                                            activeUsers[key].deviceRetryCount[pushTarget.deviceKey] = 0;
+                                        }
                                         Logic.sendPushNotification(
                                             {
                                                 fcmToken: pushTarget.fcmToken,
@@ -102,11 +130,11 @@ module.exports = function(context) {
                                             },
                                             title,
                                             body,
-                                            { type: "alarm", location: "Σε 1 ώρα" },
+                                            { type: "alarm", location: "Σε 1 ώρα", targetUser: username, targetStore: storeName, deviceKey: pushTarget.deviceKey },
                                             YOUR_DOMAIN,
                                             admin,
-                                            3600,
-                                            { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                                            Logic.ALARM_PUSH_TTL_SECONDS,
+                                            { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
                                         );
                                     });
                                 }
@@ -116,12 +144,19 @@ module.exports = function(context) {
                                 Object.values(activeUsers).filter(u => u.store === storeName && u.role === 'waiter').forEach(u => {
                                     const duty = Logic.evaluateUserDutyState(store, u.username, u, now);
                                     if (!duty.canReceiveBroadcastPush) return;
-                                    u.isRinging = true;
-                                    u.ringStartTime = now;
-                                    u.alarmReceived = false;
-                                    u.alarmFailed = false;
-                                    u.ringSource = "ΚΡΑΤΗΣΗ";
-                                    u.ringLocation = "Σε 1 ώρα";
+                                    Logic.hydrateRingingStaffUser(activeUsers, {
+                                        storeName,
+                                        store,
+                                        username: u.username,
+                                        role: 'waiter',
+                                        source: "ΚΡΑΤΗΣΗ",
+                                        location: "Σε 1 ώρα",
+                                        ringTitle: title,
+                                        ringBody: body,
+                                        isDirect: false,
+                                        force: false,
+                                        now
+                                    });
                                     staffListChanged = true;
                                     Logic.emitToUserSockets(io, u, 'ring-bell', { source: "ΚΡΑΤΗΣΗ", location: "Σε 1 ώρα" });
                                 });
@@ -135,13 +170,34 @@ module.exports = function(context) {
                                         });
                                         if (targets.length === 0) return;
                                         const key = `${storeName}_${username}`;
+                                        if (!activeUsers[key] || !activeUsers[key].isRinging) {
+                                            const hydrated = Logic.hydrateRingingStaffUser(activeUsers, {
+                                                storeName,
+                                                store,
+                                                username,
+                                                role: 'waiter',
+                                                targets,
+                                                source: "ΚΡΑΤΗΣΗ",
+                                                location: "Σε 1 ώρα",
+                                                ringTitle: title,
+                                                ringBody: body,
+                                                isDirect: false,
+                                                force: false,
+                                                now
+                                            });
+                                            if (hydrated) staffListChanged = true;
+                                        }
                                         if (activeUsers[key]) {
                                             activeUsers[key].lastPushTime = now;
                                             if (!activeUsers[key].deviceLastPushTime) activeUsers[key].deviceLastPushTime = {};
+                                            if (!activeUsers[key].deviceRetryCount) activeUsers[key].deviceRetryCount = {};
                                         }
                                         targets.forEach((pushTarget) => {
                                             if (pushTarget.session) pushTarget.session.lastPushTime = now;
-                                            if (activeUsers[key] && pushTarget.deviceKey) activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                                            if (activeUsers[key] && pushTarget.deviceKey) {
+                                                activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                                                activeUsers[key].deviceRetryCount[pushTarget.deviceKey] = 0;
+                                            }
                                             Logic.sendPushNotification(
                                                 {
                                                     fcmToken: pushTarget.fcmToken,
@@ -153,11 +209,11 @@ module.exports = function(context) {
                                                 },
                                                 title,
                                                 body,
-                                                { type: "alarm", location: "Σε 1 ώρα" },
+                                                { type: "alarm", location: "Σε 1 ώρα", targetUser: username, targetStore: storeName, deviceKey: pushTarget.deviceKey },
                                                 YOUR_DOMAIN,
                                                 admin,
-                                                3600,
-                                                { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                                                Logic.ALARM_PUSH_TTL_SECONDS,
+                                                { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
                                             );
                                         });
                                     }
@@ -185,6 +241,11 @@ module.exports = function(context) {
         for (const key in activeUsers) {
             const user = activeUsers[key];
             if (!user) continue;
+            const hasActiveRecentCall = Boolean(
+                user.isRinging &&
+                user.ringStartTime &&
+                (user.ringExpiresAt ? now < user.ringExpiresAt : (now - user.ringStartTime) < Logic.ALARM_MAX_RING_WINDOW_MS)
+            );
             if (user.sessions && typeof user.sessions === 'object') {
                 let sessionsChanged = false;
                 for (const sKey of Object.keys(user.sessions)) {
@@ -196,18 +257,22 @@ module.exports = function(context) {
                 }
                 if (sessionsChanged) {
                     if (Object.keys(user.sessions).length === 0) {
-                        const store = user.store;
-                        const wasStaff = Logic.isStaffRole(user.role);
-                        delete activeUsers[key];
-                        if (wasStaff && store) affectedStores.add(store);
-                        continue;
+                        if (!hasActiveRecentCall) {
+                            const store = user.store;
+                            const wasStaff = Logic.isStaffRole(user.role);
+                            delete activeUsers[key];
+                            if (wasStaff && store) affectedStores.add(store);
+                            continue;
+                        } else {
+                            Logic.recomputeActiveUserAggregate(user);
+                        }
                     } else {
                         Logic.recomputeActiveUserAggregate(user);
                         if (Logic.isStaffRole(user.role) && user.store) affectedStores.add(user.store);
                     }
                 }
             }
-            if (now - user.lastSeen > 3600000) {
+            if (!hasActiveRecentCall && (now - user.lastSeen > 3600000)) {
                 const store = user.store;
                 const wasStaff = Logic.isStaffRole(user.role);
                 delete activeUsers[key];
@@ -242,39 +307,98 @@ module.exports = function(context) {
         });
     }, 60000);
 
-    // 3. PUSH NOTIFICATION LOOP (ANTI-SPAM PER-DEVICE - Κάθε 1 δευτερόλεπτο)
+    // 3. PUSH NOTIFICATION LOOP (BOUNDED PROGRESSIVE BACKOFF PER-DEVICE - Κάθε 1 δευτερόλεπτο)
     setInterval(() => { 
         const now = Date.now(); 
+        const retrySchedule = Logic.ALARM_RETRY_SCHEDULE_MS || [15000, 15000, 30000, 30000, 60000, 60000];
+        const maxRetries = retrySchedule.length;
+        const maxRingWindowMs = Logic.ALARM_MAX_RING_WINDOW_MS || 300000;
+        const affectedStores = new Set();
+
         for (const key in activeUsers) { 
             const user = activeUsers[key]; 
             if (!user || !user.isRinging) continue;
+
+            // Καθαρός τερματισμός του isRinging μόλις λήξει το max retry window (~5 λεπτά)
+            const ringExpiresAt = user.ringExpiresAt || (user.ringStartTime ? user.ringStartTime + maxRingWindowMs : 0);
+            if (ringExpiresAt && now >= ringExpiresAt) {
+                console.log(`[⏱️ ALARM EXPIRED] Λήξη παραθύρου ειδοποίησης για ${user.username} (${user.store || 'unknown'}).`);
+                Logic.clearUserRingingState(user);
+                Logic.emitToUserSockets(io, user, 'stop-bell');
+                if (user.store && Logic.isStaffRole(user.role)) {
+                    affectedStores.add(user.store);
+                }
+                continue;
+            }
+
             const store = user.store ? storesData[user.store] : null;
-            const interval = 15000;
+            const buildRetryContent = () => {
+                const uniqueId = Math.floor(Math.random() * 10000);
+                const bells = "🔔".repeat((Math.floor(now / 1000) % 3) + 1);
+                const isDriverDelivery = user.role === 'driver' && Boolean(user.ringOrderId);
+                const defaultTitle = user.role === 'admin'
+                    ? "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕"
+                    : (isDriverDelivery ? "🛵 ΝΕΑ ΔΙΑΝΟΜΗ!" : "📞 ΣΕ ΚΑΛΟΥΝ!");
+                const resolvedBaseTitle = (user.ringTitle && String(user.ringTitle).trim())
+                    || (user.ringSource && String(user.ringSource).trim())
+                    || defaultTitle;
+                const defaultBody = user.role === 'admin'
+                    ? "Πατήστε για προβολή"
+                    : (isDriverDelivery ? "Έτοιμη παραγγελία για διανομή!" : "ΑΠΑΝΤΗΣΕ ΤΩΡΑ!");
+                const rawRingLoc = (user.ringLocation && String(user.ringLocation).trim()) ? String(user.ringLocation).trim() : null;
+                const resolvedBaseBody = (user.ringBody && String(user.ringBody).trim())
+                    || (rawRingLoc && rawRingLoc !== resolvedBaseTitle ? rawRingLoc : null)
+                    || defaultBody;
+                return {
+                    title: `${resolvedBaseTitle} #${uniqueId}`,
+                    body: `${resolvedBaseBody} ${bells} [${uniqueId}]`
+                };
+            };
 
             if (store && Logic.isStaffRole(user.role)) {
+                // Per-device ACK fallback: μετά από 10s, ενεργοποιούμε Push fallback ΜΟΝΟ για online συσκευές που ΔΕΝ έχουν στείλει alarm-received
+                const pastFallbackGrace = Boolean(
+                    user.ringStartTime &&
+                    (now - user.ringStartTime >= 10000)
+                );
                 const targets = Logic.getPushTargetsForUser(store, user.store, user.username, activeUsers, {
                     respectDeviceOnline: true,
-                    respectDuty: true,
+                    allowUnackedOnlineDevices: pastFallbackGrace,
+                    respectDuty: !user.ringForce,
+                    isDirectCall: Boolean(user.ringIsDirect),
+                    force: Boolean(user.ringForce),
                     io,
                     now
                 });
                 if (targets.length === 0) continue;
                 if (!user.deviceLastPushTime) user.deviceLastPushTime = {};
+                if (!user.deviceRetryCount) user.deviceRetryCount = {};
 
                 targets.forEach((pushTarget) => {
+                    const devKey = pushTarget.deviceKey || 'default';
+                    const retryCount = Number(user.deviceRetryCount[devKey]) || 0;
+                    if (retryCount >= maxRetries) return;
+
                     const lastDevicePush = (pushTarget.session && pushTarget.session.lastPushTime)
-                        || user.deviceLastPushTime[pushTarget.deviceKey]
+                        || user.deviceLastPushTime[devKey]
                         || 0;
-                    if (!lastDevicePush || (now - lastDevicePush >= interval)) {
+                    const requiredInterval = retrySchedule[retryCount];
+
+                    if (!lastDevicePush || (now - lastDevicePush >= requiredInterval)) {
                         if (pushTarget.session) pushTarget.session.lastPushTime = now;
-                        if (pushTarget.deviceKey) user.deviceLastPushTime[pushTarget.deviceKey] = now;
+                        user.deviceLastPushTime[devKey] = now;
+                        user.deviceRetryCount[devKey] = retryCount + 1;
                         user.lastPushTime = now;
 
-                        const uniqueId = Math.floor(Math.random() * 10000);
-                        const bells = "🔔".repeat((Math.floor(now / 1000) % 3) + 1);
-                        const title = user.role === 'admin' ? `ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕 #${uniqueId}` : `📞 ΣΕ ΚΑΛΟΥΝ! #${uniqueId}`;
-                        const baseBody = user.role === 'admin' ? "Πατήστε για προβολή" : "ΑΠΑΝΤΗΣΕ ΤΩΡΑ!"; 
-                        const body = `${baseBody} ${bells} [${uniqueId}]`;
+                        const { title, body } = buildRetryContent();
+                        const pushData = {
+                            type: "alarm",
+                            targetUser: user.username,
+                            targetStore: user.store,
+                            deviceKey: pushTarget.deviceKey
+                        };
+                        if (user.ringOrderId) pushData.orderId = user.ringOrderId;
+                        if (user.ringLocation) pushData.location = user.ringLocation;
                         Logic.sendPushNotification(
                             {
                                 fcmToken: pushTarget.fcmToken,
@@ -286,36 +410,40 @@ module.exports = function(context) {
                             },
                             title,
                             body,
-                            { type: "alarm" },
+                            pushData,
                             YOUR_DOMAIN,
                             admin,
-                            undefined,
-                            { storeName: user.store, username: user.username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                            Logic.ALARM_PUSH_TTL_SECONDS,
+                            { storeName: user.store, username: user.username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
                         );
                     }
                 });
             } else if (user.fcmToken) {
                 if (user.status === 'online') continue;
-                if (!user.lastPushTime || (now - user.lastPushTime >= interval)) {
+                const retryCount = Number(user.retryCount) || 0;
+                if (retryCount >= maxRetries) continue;
+                const requiredInterval = retrySchedule[retryCount];
+                if (!user.lastPushTime || (now - user.lastPushTime >= requiredInterval)) {
                     user.lastPushTime = now;
-                    const uniqueId = Math.floor(Math.random() * 10000);
-                    const bells = "🔔".repeat((Math.floor(now / 1000) % 3) + 1);
-                    const title = user.role === 'admin' ? `ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕 #${uniqueId}` : `📞 ΣΕ ΚΑΛΟΥΝ! #${uniqueId}`;
-                    const baseBody = user.role === 'admin' ? "Πατήστε για προβολή" : "ΑΠΑΝΤΗΣΕ ΤΩΡΑ!"; 
-                    const body = `${baseBody} ${bells} [${uniqueId}]`;
+                    user.retryCount = retryCount + 1;
+                    const { title, body } = buildRetryContent();
                     Logic.sendPushNotification(
                         user,
                         title,
                         body,
-                        { type: "alarm" },
+                        { type: "alarm", targetUser: user.username, targetStore: user.store },
                         YOUR_DOMAIN,
                         admin,
-                        undefined,
-                        { storeName: user.store, username: user.username, storesData, activeUsers, db }
+                        Logic.ALARM_PUSH_TTL_SECONDS,
+                        { storeName: user.store, username: user.username, storesData, activeUsers, db, io }
                     ); 
                 }
             }
-        } 
+        }
+
+        affectedStores.forEach(storeName => {
+            Logic.broadcastStaffList(storeName, io, storesData, activeUsers);
+        });
     }, 1000);
 
     // 4. HEARTBEAT CHECK (PER-DEVICE - Κάθε 10 δευτερόλεπτα)

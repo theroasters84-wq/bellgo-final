@@ -84,9 +84,18 @@ const STATS_COMPACTION_RECENT_EVENTS_LIMIT = 50;
 // ✅ Phase 4 (Push Notifications): Multi-Device, Global Token Uniqueness & Shift Hygiene
 const globalTokenOwners = new Map();
 const tokenUniquenessQueues = new Map();
+const recentlyInvalidatedTokens = new Map();
+const INVALIDATED_TOKEN_TTL_MS = 15 * 60 * 1000;
+const INVALIDATED_TOKEN_MAX_ENTRIES = 5000;
 const MAX_DEVICES_PER_USER = 5;
 const DEFAULT_STALE_SHIFT_HOURS = 14;
-const ONLINE_DEVICE_GRACE_MS = 30 * 1000;
+const ONLINE_DEVICE_GRACE_MS = 20 * 1000;
+const ALARM_PUSH_TTL_SECONDS = 300;
+const ALARM_RETRY_SCHEDULE_MS = [15000, 15000, 30000, 30000, 60000, 60000];
+const ALARM_MAX_RING_WINDOW_MS = 5 * 60 * 1000;
+const LAST_SEEN_PERSIST_INTERVAL_MS = 20 * 60 * 1000;
+const LAST_SEEN_DISCONNECT_DEBOUNCE_MS = 60 * 1000;
+const lastSeenPersistedAt = new Map();
 const DEFAULT_SHIFT_HYGIENE = {
     enabled: true,
     autoEndShiftOnReset: true,
@@ -565,6 +574,10 @@ const defaultSettings = {
 
 module.exports = {
     defaultSettings,
+    ALARM_PUSH_TTL_SECONDS,
+    ALARM_RETRY_SCHEDULE_MS,
+    ALARM_MAX_RING_WINDOW_MS,
+    LAST_SEEN_PERSIST_INTERVAL_MS,
 
     escapeHtml(value) {
         if (value === null || value === undefined) return '';
@@ -2294,6 +2307,60 @@ module.exports = {
         return hashFcmTokenInternal(token.trim());
     },
 
+    isAndroidWebViewSocket(socket) {
+        try {
+            const ua = (socket && socket.handshake && socket.handshake.headers && socket.handshake.headers['user-agent'])
+                ? String(socket.handshake.headers['user-agent'])
+                : '';
+            if (!ua || !/Android/i.test(ua)) return false;
+            return /;\s*wv\)|\bwv\b/i.test(ua);
+        } catch (_) {
+            return false;
+        }
+    },
+
+    markTokenInvalidated(token, now = Date.now()) {
+        if (typeof token !== 'string' || !token.trim()) return;
+        const tokenHash = hashFcmTokenInternal(token.trim());
+        if (recentlyInvalidatedTokens.size >= INVALIDATED_TOKEN_MAX_ENTRIES) {
+            for (const [k, ts] of recentlyInvalidatedTokens.entries()) {
+                if ((now - ts) > INVALIDATED_TOKEN_TTL_MS) {
+                    recentlyInvalidatedTokens.delete(k);
+                }
+            }
+        }
+        recentlyInvalidatedTokens.set(tokenHash, now);
+    },
+
+    isRecentlyInvalidatedToken(token, now = Date.now()) {
+        if (typeof token !== 'string' || !token.trim()) return false;
+        const tokenHash = hashFcmTokenInternal(token.trim());
+        const ts = recentlyInvalidatedTokens.get(tokenHash);
+        if (!ts) return false;
+        if ((now - ts) > INVALIDATED_TOKEN_TTL_MS) {
+            recentlyInvalidatedTokens.delete(tokenHash);
+            return false;
+        }
+        return true;
+    },
+
+    findNativeFlagForToken(store, username, token) {
+        if (!store || !username || typeof token !== 'string' || !token.trim()) return false;
+        const cleanTok = token.trim();
+        const devices = store.staffDevices && store.staffDevices[username] && store.staffDevices[username].devices;
+        if (isPlainObject(devices)) {
+            for (const dev of Object.values(devices)) {
+                if (dev && dev.token === cleanTok && dev.isNative) {
+                    return true;
+                }
+            }
+        }
+        if (store.staffTokens && store.staffTokens[username] && store.staffTokens[username].token === cleanTok && store.staffTokens[username].isNative) {
+            return true;
+        }
+        return false;
+    },
+
     resolveDeviceKey({ deviceId = null, token = null, isNative = false, isAndroid = false, socket = null } = {}) {
         const cleanDeviceId = sanitizeDeviceIdInternal(deviceId);
         if (cleanDeviceId) {
@@ -2611,9 +2678,11 @@ module.exports = {
         }
 
         // 1. Deduplicate ίδιο token κάτω από άλλο deviceKey του ίδιου χρήστη (π.χ. clear localStorage / legacy migration)
+        let dedupWasNative = false;
         if (cleanToken) {
             Object.entries({ ...record.devices }).forEach(([otherKey, otherDev]) => {
                 if (otherKey !== deviceKey && otherDev && otherDev.token === cleanToken) {
+                    if (otherDev.isNative) dedupWasNative = true;
                     delete record.devices[otherKey];
                     changed = true;
                     if (db && storeName) {
@@ -2625,11 +2694,24 @@ module.exports = {
 
         const existingDev = record.devices[deviceKey];
         const nextToken = cleanToken || (existingDev ? existingDev.token : null);
-        const nextIsNative = Boolean(isNative);
-        const nextIsAndroid = Boolean(isAndroid || nextIsNative);
-        const nextPlatform = platform && platform !== 'unknown'
-            ? platform
-            : (existingDev && existingDev.platform ? existingDev.platform : (nextIsNative ? 'native-android' : (nextIsAndroid ? 'web-mobile' : 'unknown')));
+        // Προστασία isNative: true — δεν υποβαθμίζεται ποτέ σε false για ίδιο native token ή ίδια native συσκευή (π.χ. Android WebView)
+        const existingSameTokenNative = Boolean(
+            cleanToken && (
+                dedupWasNative ||
+                (existingDev && existingDev.isNative && (!existingDev.token || existingDev.token === cleanToken)) ||
+                (store.staffTokens && store.staffTokens[username] && store.staffTokens[username].token === cleanToken && store.staffTokens[username].isNative)
+            )
+        );
+        const existingSameDeviceNative = Boolean(
+            existingDev && existingDev.isNative && (!cleanToken || !existingDev.token || existingDev.token === cleanToken)
+        );
+        const nextIsNative = Boolean(isNative) || existingSameTokenNative || existingSameDeviceNative;
+        const nextIsAndroid = Boolean(isAndroid || nextIsNative || (existingDev && existingDev.isAndroid));
+        const nextPlatform = (nextIsNative && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
+            ? (existingDev && existingDev.platform && existingDev.platform.startsWith('native') ? existingDev.platform : 'native-android')
+            : (platform && platform !== 'unknown'
+                ? platform
+                : (existingDev && existingDev.platform ? existingDev.platform : (nextIsNative ? 'native-android' : (nextIsAndroid ? 'web-mobile' : 'unknown'))));
 
         const devChanged = !existingDev
             || (existingDev.token || null) !== (nextToken || null)
@@ -2648,6 +2730,9 @@ module.exports = {
                 updatedAt: now,
                 lastSeenAt: now
             };
+            if (storeName && username && deviceKey) {
+                lastSeenPersistedAt.set(`${storeName}::${username}::${deviceKey}`, now);
+            }
             changed = true;
         } else if (existingDev) {
             existingDev.lastSeenAt = now;
@@ -2694,6 +2779,55 @@ module.exports = {
         }
 
         return { changed, record };
+    },
+
+    persistStaffDeviceLastSeen(storeName, store, username, deviceKey, db, admin = null, options = {}) {
+        if (!storeName || !store || !username || !deviceKey) return false;
+        const dev = store.staffDevices && store.staffDevices[username] && store.staffDevices[username].devices
+            ? store.staffDevices[username].devices[deviceKey]
+            : null;
+        if (!dev || typeof dev !== 'object') return false;
+
+        const now = Number(options.now) || Date.now();
+        const force = Boolean(options.force);
+        const minIntervalMs = Number(options.minIntervalMs) || LAST_SEEN_PERSIST_INTERVAL_MS;
+        dev.lastSeenAt = now;
+
+        if (!db) return false;
+        const persistKey = `${storeName}::${username}::${deviceKey}`;
+        const lastPersisted = lastSeenPersistedAt.get(persistKey) || Number(dev.updatedAt) || 0;
+        const thresholdMs = force ? LAST_SEEN_DISCONNECT_DEBOUNCE_MS : minIntervalMs;
+        if (lastPersisted > 0 && (now - lastPersisted) < thresholdMs) {
+            return false;
+        }
+
+        if (lastSeenPersistedAt.size > 10000) {
+            lastSeenPersistedAt.clear();
+        }
+        lastSeenPersistedAt.set(persistKey, now);
+
+        try {
+            const docRef = db.collection('stores').doc(storeName);
+            const FieldPathCtor = (admin && admin.firestore && typeof admin.firestore.FieldPath === 'function')
+                ? admin.firestore.FieldPath
+                : null;
+            if (FieldPathCtor) {
+                const fieldPath = new FieldPathCtor('staffDevices', String(username), 'devices', String(deviceKey), 'lastSeenAt');
+                Promise.resolve(docRef.update(fieldPath, now)).catch(() => {
+                    Promise.resolve(docRef.set({
+                        staffDevices: { [username]: { devices: { [deviceKey]: { lastSeenAt: now } } } }
+                    }, { merge: true })).catch(() => {});
+                });
+            } else {
+                Promise.resolve(docRef.set({
+                    staffDevices: { [username]: { devices: { [deviceKey]: { lastSeenAt: now } } } }
+                }, { merge: true })).catch(() => {});
+            }
+            return true;
+        } catch (e) {
+            console.log("Firestore lastSeenAt persist error (ignored):", e && e.message ? e.message : e);
+            return false;
+        }
     },
 
     removeStaffDevice({ storeName, store, username, deviceKey = null, token = null, db = null, admin = null } = {}) {
@@ -2940,6 +3074,7 @@ module.exports = {
         }
 
         // 1c. Καθαρισμός σε activeUsers (όλες οι άλλες εγγραφές / sessions με το ίδιο token)
+        const evictedNotifySockets = new Set();
         if (activeUsers && isPlainObject(activeUsers)) {
             Object.entries(activeUsers).forEach(([, u]) => {
                 if (!u || this.normalizeRole(u.role, 'customer') === 'customer') return;
@@ -2952,16 +3087,30 @@ module.exports = {
                         if (isSameTargetUser && sKey === deviceKey) return;
                         s.fcmToken = null;
                         userTouched = true;
+                        if (!isSameTargetUser) {
+                            const sids = Array.isArray(s.socketIds) ? s.socketIds : (s.socketId ? [s.socketId] : []);
+                            sids.forEach((sid) => { if (sid) evictedNotifySockets.add(sid); });
+                        }
                     });
                 }
                 if (!isSameTargetUser && u.fcmToken === cleanToken) {
                     u.fcmToken = null;
                     userTouched = true;
+                    if (u.socketId) evictedNotifySockets.add(u.socketId);
                 }
                 if (userTouched) {
                     this.recomputeActiveUserAggregate(u);
                     if (u.store) affectedStores.add(u.store);
                 }
+            });
+        }
+
+        if (io && evictedNotifySockets.size > 0) {
+            evictedNotifySockets.forEach((sid) => {
+                io.to(sid).emit('token-refresh-required', {
+                    reason: 'token_transferred',
+                    invalidToken: cleanToken
+                });
             });
         }
 
@@ -3103,7 +3252,7 @@ module.exports = {
         const key = `${storeName}_${username}`;
         const normalizedRole = this.normalizeRole(role, 'waiter');
         const prevUser = activeUsers[key];
-        const wasRinging = Boolean(prevUser && prevUser.isRinging);
+        const wasRinging = Boolean(prevUser && prevUser.isRinging && (!prevUser.ringExpiresAt || now < prevUser.ringExpiresAt));
 
         let user = prevUser;
         if (!user) {
@@ -3115,30 +3264,37 @@ module.exports = {
                 fcmToken: fcmToken || null,
                 status,
                 lastSeen: now,
+                isHydratedForRing: false,
                 isRinging: false,
                 isNative: Boolean(isNative),
                 isAndroid: Boolean(isAndroid || isNative),
                 ringStartTime: undefined,
+                ringExpiresAt: undefined,
                 alarmReceived: false,
                 alarmFailed: false,
                 lastPushTime: undefined,
                 ringSource: null,
                 ringLocation: null,
+                ringTitle: null,
+                ringBody: null,
+                ringIsDirect: false,
+                ringForce: false,
+                ringOrderId: null,
                 sessions: {},
-                deviceLastPushTime: {}
+                deviceLastPushTime: {},
+                deviceRetryCount: {},
+                deviceAlarmAcked: {}
             };
             activeUsers[key] = user;
         } else {
             user.role = normalizedRole;
+            user.isHydratedForRing = false;
             if (!isPlainObject(user.sessions)) user.sessions = {};
             if (!isPlainObject(user.deviceLastPushTime)) user.deviceLastPushTime = {};
+            if (!isPlainObject(user.deviceRetryCount)) user.deviceRetryCount = {};
+            if (!isPlainObject(user.deviceAlarmAcked)) user.deviceAlarmAcked = {};
             if (!wasRinging) {
-                user.isRinging = false;
-                user.ringStartTime = undefined;
-                user.alarmReceived = false;
-                user.alarmFailed = false;
-                user.ringSource = null;
-                user.ringLocation = null;
+                this.clearUserRingingState(user);
             }
         }
 
@@ -3177,15 +3333,26 @@ module.exports = {
             socketIds.push(socket.id);
         }
 
+        const existingNativeProtected = Boolean(
+            (existingSess && existingSess.isNative && (!resolvedToken || !existingSess.fcmToken || existingSess.fcmToken === resolvedToken)) ||
+            (persistedDev && persistedDev.isNative && (!resolvedToken || !persistedDev.token || persistedDev.token === resolvedToken)) ||
+            (resolvedToken && this.findNativeFlagForToken(store, username, resolvedToken))
+        );
+        const resolvedSessionIsNative = (isNative !== undefined ? Boolean(isNative) : false) || existingNativeProtected;
+        const resolvedSessionIsAndroid = (isAndroid !== undefined ? Boolean(isAndroid) : false) || resolvedSessionIsNative || Boolean((existingSess && existingSess.isAndroid) || (persistedDev && persistedDev.isAndroid));
+        const resolvedSessionPlatform = (resolvedSessionIsNative && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
+            ? ((existingSess && existingSess.platform && existingSess.platform.startsWith('native')) ? existingSess.platform : 'native-android')
+            : ((platform && platform !== 'unknown') ? platform : ((existingSess && existingSess.platform) || (persistedDev && persistedDev.platform) || 'unknown'));
+
         user.sessions[deviceKey] = {
             deviceKey,
             socketId: (socket && socket.id) ? socket.id : (existingSess ? existingSess.socketId : null),
             socketIds,
             fcmToken: resolvedToken,
             role: normalizedRole,
-            isNative: isNative !== undefined ? Boolean(isNative) : Boolean((existingSess && existingSess.isNative) || (persistedDev && persistedDev.isNative)),
-            isAndroid: isAndroid !== undefined ? Boolean(isAndroid) : Boolean((existingSess && existingSess.isAndroid) || (persistedDev && persistedDev.isAndroid)),
-            platform: (platform && platform !== 'unknown') ? platform : ((existingSess && existingSess.platform) || (persistedDev && persistedDev.platform) || 'unknown'),
+            isNative: resolvedSessionIsNative,
+            isAndroid: resolvedSessionIsAndroid,
+            platform: resolvedSessionPlatform,
             status: status || (existingSess && existingSess.status) || 'online',
             lastSeen: now,
             lastPushTime: existingSess ? existingSess.lastPushTime : undefined,
@@ -3203,6 +3370,137 @@ module.exports = {
         }
 
         this.recomputeActiveUserAggregate(user);
+        return user;
+    },
+
+    clearUserRingingState(user) {
+        if (!user || typeof user !== 'object') return;
+        user.isRinging = false;
+        user.alarmFailed = false;
+        user.alarmReceived = false;
+        user.ringStartTime = undefined;
+        user.ringExpiresAt = undefined;
+        user.ringSource = null;
+        user.ringLocation = null;
+        user.ringTitle = null;
+        user.ringBody = null;
+        user.ringIsDirect = false;
+        user.ringForce = false;
+        user.ringOrderId = null;
+        user.retryCount = 0;
+        user.deviceRetryCount = {};
+        user.deviceAlarmAcked = {};
+        if (isPlainObject(user.sessions)) {
+            Object.values(user.sessions).forEach((s) => {
+                if (s) s.alarmReceived = false;
+            });
+        }
+    },
+
+    hydrateRingingStaffUser(activeUsers, {
+        storeName,
+        store = null,
+        username,
+        role = null,
+        targets = [],
+        source = null,
+        location = null,
+        ringTitle = null,
+        ringBody = null,
+        orderId = null,
+        isDirect = false,
+        force = false,
+        now = Date.now(),
+        ringWindowMs = ALARM_MAX_RING_WINDOW_MS
+    } = {}) {
+        if (!activeUsers || !storeName || !username) return null;
+        const key = `${storeName}_${username}`;
+        let user = activeUsers[key];
+
+        if (!user) {
+            const devRecord = (store && isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]))
+                ? store.staffDevices[username]
+                : null;
+            const tokenData = (store && isPlainObject(store.staffTokens) && isPlainObject(store.staffTokens[username]))
+                ? store.staffTokens[username]
+                : null;
+            const targetList = Array.isArray(targets) ? targets.filter(Boolean) : [];
+            if (!devRecord && !tokenData && targetList.length === 0) return null;
+
+            const devEntries = (devRecord && isPlainObject(devRecord.devices))
+                ? Object.values(devRecord.devices).filter(Boolean)
+                : [];
+            const nativeDev = devEntries.find(d => d.isNative && d.token);
+            const firstTokenDev = nativeDev || devEntries.find(d => d.token);
+            const resolvedRole = this.normalizeRole(
+                role || (devRecord && devRecord.role) || (tokenData && tokenData.role) || (targetList[0] && targetList[0].role),
+                'waiter'
+            );
+            const anyNative = Boolean(
+                targetList.some(pt => Boolean(pt.isNative)) ||
+                nativeDev ||
+                (tokenData && tokenData.isNative)
+            );
+            const anyAndroid = Boolean(anyNative || devEntries.some(d => Boolean(d.isAndroid)));
+            const firstToken = (targetList[0] && targetList[0].fcmToken)
+                || (firstTokenDev && firstTokenDev.token)
+                || (tokenData && tokenData.token)
+                || null;
+
+            let persistedLastSeen = 0;
+            if (devRecord && Number(devRecord.shiftStartedAt)) persistedLastSeen = Math.max(persistedLastSeen, Number(devRecord.shiftStartedAt));
+            if (devRecord && Number(devRecord.dutyUpdatedAt)) persistedLastSeen = Math.max(persistedLastSeen, Number(devRecord.dutyUpdatedAt));
+            devEntries.forEach(d => {
+                if (Number(d.lastSeenAt)) persistedLastSeen = Math.max(persistedLastSeen, Number(d.lastSeenAt));
+                if (Number(d.updatedAt)) persistedLastSeen = Math.max(persistedLastSeen, Number(d.updatedAt));
+            });
+
+            user = {
+                store: storeName,
+                username,
+                role: resolvedRole,
+                socketId: null,
+                fcmToken: firstToken,
+                status: 'offline',
+                lastSeen: persistedLastSeen,
+                isHydratedForRing: true,
+                isRinging: false,
+                isNative: anyNative,
+                isAndroid: anyAndroid,
+                dutyStatus: (devRecord && devRecord.dutyStatus) || 'on_duty',
+                dutyReason: (devRecord && devRecord.dutyReason) || null,
+                sessions: {},
+                deviceLastPushTime: {},
+                deviceRetryCount: {},
+                deviceAlarmAcked: {}
+            };
+            activeUsers[key] = user;
+        }
+
+        if (!isPlainObject(user.sessions)) user.sessions = {};
+        user.isRinging = true;
+        user.ringStartTime = now;
+        user.ringExpiresAt = now + (Number(ringWindowMs) > 0 ? Number(ringWindowMs) : ALARM_MAX_RING_WINDOW_MS);
+        user.alarmReceived = false;
+        user.alarmFailed = false;
+        user.ringSource = source || null;
+        user.ringLocation = location || null;
+        user.ringTitle = ringTitle || source || null;
+        user.ringBody = ringBody || null;
+        user.ringIsDirect = Boolean(isDirect);
+        user.ringForce = Boolean(force);
+        user.ringOrderId = orderId !== undefined && orderId !== null ? orderId : null;
+        user.retryCount = 0;
+        user.deviceLastPushTime = {};
+        user.deviceRetryCount = {};
+        user.deviceAlarmAcked = {};
+        Object.values(user.sessions).forEach((s) => {
+            if (s) {
+                s.alarmReceived = false;
+                s.lastPushTime = undefined;
+            }
+        });
+
         return user;
     },
 
@@ -3324,13 +3622,17 @@ module.exports = {
         const subjectToAutoOffDuty = (role !== 'admin') || Boolean(hygiene.includeAdminsInAutoOffDuty);
         if (dutyStatus !== 'off_duty' && subjectToAutoOffDuty && hygiene.staleShiftHours > 0) {
             const hasLiveOnlineSession = Boolean(
-                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some(
-                    s => s && s.status === 'online' && Array.isArray(s.socketIds) && s.socketIds.length > 0 && (now - (Number(s.lastSeen) || 0)) < 300000
-                )
+                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some((s) => {
+                    if (!s) return false;
+                    const age = now - (Number(s.lastSeen) || 0);
+                    if (age >= 300000) return false;
+                    const hasSocket = Array.isArray(s.socketIds) && s.socketIds.length > 0;
+                    return (hasSocket && (s.status === 'online' || s.status === 'background')) || s.status === 'sleeping';
+                })
             );
             if (!hasLiveOnlineSession) {
                 let latestActivity = 0;
-                if (activeUser && Number(activeUser.lastSeen)) latestActivity = Math.max(latestActivity, Number(activeUser.lastSeen));
+                if (activeUser && !activeUser.isHydratedForRing && Number(activeUser.lastSeen)) latestActivity = Math.max(latestActivity, Number(activeUser.lastSeen));
                 if (record && Number(record.shiftStartedAt)) latestActivity = Math.max(latestActivity, Number(record.shiftStartedAt));
                 if (record && Number(record.dutyUpdatedAt)) latestActivity = Math.max(latestActivity, Number(record.dutyUpdatedAt));
                 if (record && isPlainObject(record.devices)) {
@@ -3423,11 +3725,7 @@ module.exports = {
             if (normalizedStatus === 'on_duty') {
                 activeUser.shiftStartedAt = now;
             } else if (activeUser.isRinging) {
-                activeUser.isRinging = false;
-                activeUser.alarmFailed = false;
-                activeUser.alarmReceived = false;
-                activeUser.ringSource = null;
-                activeUser.ringLocation = null;
+                this.clearUserRingingState(activeUser);
                 if (io) {
                     this.emitToUserSockets(io, activeUser, 'stop-bell');
                 }
@@ -3472,9 +3770,13 @@ module.exports = {
             const key = `${storeName}_${username}`;
             const activeUser = activeUsers && activeUsers[key] ? activeUsers[key] : null;
             const hasActiveOnlineSocket = Boolean(
-                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some(
-                    s => s && s.status === 'online' && Array.isArray(s.socketIds) && s.socketIds.length > 0 && (now - (Number(s.lastSeen) || 0)) < 300000
-                )
+                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some((s) => {
+                    if (!s) return false;
+                    const age = now - (Number(s.lastSeen) || 0);
+                    if (age >= 300000) return false;
+                    const hasSocket = Array.isArray(s.socketIds) && s.socketIds.length > 0;
+                    return (hasSocket && (s.status === 'online' || s.status === 'background')) || s.status === 'sleeping';
+                })
             );
             if (hasActiveOnlineSocket) return;
 
@@ -3485,11 +3787,7 @@ module.exports = {
                 activeUser.dutyStatus = 'off_duty';
                 activeUser.dutyReason = 'auto_reset';
                 if (activeUser.isRinging) {
-                    activeUser.isRinging = false;
-                    activeUser.alarmFailed = false;
-                    activeUser.alarmReceived = false;
-                    activeUser.ringSource = null;
-                    activeUser.ringLocation = null;
+                    this.clearUserRingingState(activeUser);
                     if (io) this.emitToUserSockets(io, activeUser, 'stop-bell');
                 }
                 if (io) {
@@ -3514,6 +3812,7 @@ module.exports = {
         if (!store || !storeName || !username) return [];
         const {
             respectDeviceOnline = true,
+            allowUnackedOnlineDevices = false,
             respectDuty = true,
             isDirectCall = false,
             force = false,
@@ -3544,7 +3843,8 @@ module.exports = {
                 if (!anyConnected) return false;
             }
             const lastSeen = Number(session.lastSeen) || 0;
-            if (lastSeen > 0 && (now - lastSeen) > Math.max(ONLINE_DEVICE_GRACE_MS, 60000)) {
+            const graceMs = session.isNative ? 30000 : ONLINE_DEVICE_GRACE_MS;
+            if (lastSeen > 0 && (now - lastSeen) > graceMs) {
                 return false;
             }
             return true;
@@ -3652,8 +3952,14 @@ module.exports = {
                 continue;
             }
             if (respectDeviceOnline && isSessionCurrentlyOnline(sess)) {
-                // Φιμώνουμε ΜΟΝΟ τη συγκεκριμένη συσκευή που είναι ενεργά online — ΠΟΤΕ τις άλλες συσκευές του χρήστη!
-                continue;
+                const devAcked = Boolean(
+                    (sess && sess.alarmReceived) ||
+                    (activeUser && isPlainObject(activeUser.deviceAlarmAcked) && candidate.deviceKey && activeUser.deviceAlarmAcked[candidate.deviceKey])
+                );
+                if (!allowUnackedOnlineDevices || devAcked) {
+                    // Φιμώνουμε ΜΟΝΟ τη συγκεκριμένη συσκευή που είναι ενεργά online (και έχει επιβεβαιώσει αν πέρασε το fallback grace) — ΠΟΤΕ τις άλλες συσκευές του χρήστη!
+                    continue;
+                }
             }
             targets.push(candidate);
         }
@@ -3733,6 +4039,8 @@ module.exports = {
         }
 
         let cleaned = false;
+        const affectedSocketsForRefresh = new Set();
+        this.markTokenInvalidated(failedToken);
 
         if (target && target.fcmToken === failedToken) {
             target.fcmToken = null;
@@ -3748,12 +4056,15 @@ module.exports = {
                         if (s && s.fcmToken === failedToken) {
                             s.fcmToken = null;
                             cleaned = true;
+                            const sids = Array.isArray(s.socketIds) ? s.socketIds : (s.socketId ? [s.socketId] : []);
+                            sids.forEach((sid) => { if (sid) affectedSocketsForRefresh.add(sid); });
                         }
                     });
                 }
                 if (activeUser.fcmToken === failedToken) {
                     activeUser.fcmToken = null;
                     cleaned = true;
+                    if (activeUser.socketId) affectedSocketsForRefresh.add(activeUser.socketId);
                 }
                 this.recomputeActiveUserAggregate(activeUser);
             }
@@ -3826,6 +4137,15 @@ module.exports = {
             }
         }
 
+        if (cleaned && ctx.io && affectedSocketsForRefresh.size > 0) {
+            affectedSocketsForRefresh.forEach((sid) => {
+                ctx.io.to(sid).emit('token-refresh-required', {
+                    reason: 'invalid_token',
+                    invalidToken: failedToken
+                });
+            });
+        }
+
         return cleaned;
     },
 
@@ -3837,7 +4157,7 @@ module.exports = {
         const fcmToken = target.fcmToken.trim();
         const safeDataPayload = (dataPayload && typeof dataPayload === 'object') ? dataPayload : { type: "alarm" };
         const parsedTtl = (ttlSeconds !== undefined && ttlSeconds !== null) ? Number(ttlSeconds) : NaN;
-        const defaultTtlSeconds = safeDataPayload.type === 'info' ? 3600 : 60;
+        const defaultTtlSeconds = safeDataPayload.type === 'info' ? 3600 : ALARM_PUSH_TTL_SECONDS;
         const resolvedTtlSeconds = (Number.isFinite(parsedTtl) && parsedTtl > 0)
             ? Math.min(2419200, Math.max(1, Math.floor(parsedTtl)))
             : defaultTtlSeconds;
@@ -3887,6 +4207,9 @@ module.exports = {
         }
         if (!normalizedData.targetUser && target.username !== null && target.username !== undefined && String(target.username).trim()) {
             normalizedData.targetUser = String(target.username);
+        }
+        if (!normalizedData.deviceKey && target.deviceKey !== null && target.deviceKey !== undefined && String(target.deviceKey).trim()) {
+            normalizedData.deviceKey = String(target.deviceKey);
         }
 
         let msg;
@@ -3960,11 +4283,22 @@ module.exports = {
         }
     },
 
-    notifyAdmin(storeName, title, body, excludeSocketId = null, location = "", orderId = null, storesData, activeUsers, io, YOUR_DOMAIN, admin, skipAdmins = false) {
+    notifyAdmin(storeName, title, body, excludeSocketId = null, location = "", orderId = null, storesData, activeUsers, io, YOUR_DOMAIN, admin, skipAdmins = false, db = null) {
         const store = storesData[storeName];
         if (!store) return;
 
         const now = Date.now();
+        let resolvedDb = db || null;
+        if (!resolvedDb && admin && typeof admin.firestore === 'function') {
+            try {
+                if (!Array.isArray(admin.apps) || admin.apps.length > 0) {
+                    resolvedDb = admin.firestore();
+                }
+            } catch (_) {
+                resolvedDb = null;
+            }
+        }
+        let staffListNeedsBroadcast = false;
 
         Object.values(activeUsers).filter(u => {
             const uRole = this.normalizeRole(u.role, 'customer');
@@ -3983,12 +4317,21 @@ module.exports = {
             const isOnlyExcludedSocket = Boolean(excludeSocketId && sids.length === 1 && sids[0] === excludeSocketId);
             if (isOnlyExcludedSocket) return;
 
-            u.isRinging = true;
-            u.ringStartTime = now;
-            u.alarmReceived = false;
-            u.alarmFailed = false;
-            u.ringSource = title;
-            u.ringLocation = location;
+            this.hydrateRingingStaffUser(activeUsers, {
+                storeName,
+                store,
+                username: u.username,
+                role: uRole,
+                source: title,
+                location,
+                ringTitle: title,
+                ringBody: body,
+                orderId,
+                isDirect: false,
+                force: false,
+                now
+            });
+            staffListNeedsBroadcast = true;
             this.emitToUserSockets(io, u, 'ring-bell', { source: title, location: location }, excludeSocketId);
         });
 
@@ -4009,10 +4352,32 @@ module.exports = {
                 if (targets.length === 0) return;
 
                 const key = `${storeName}_${username}`;
+                // Ενυδάτωση offline (>1h / post-restart) on-duty staff ώστε να τρέχει το bounded retry loop, το /api/ack-alarm & το ring-bell στο reconnect
+                if (!activeUsers[key]) {
+                    const hydrated = this.hydrateRingingStaffUser(activeUsers, {
+                        storeName,
+                        store,
+                        username,
+                        role: dRole,
+                        targets,
+                        source: title,
+                        location,
+                        ringTitle: title,
+                        ringBody: body,
+                        orderId,
+                        isDirect: false,
+                        force: false,
+                        now
+                    });
+                    if (hydrated) staffListNeedsBroadcast = true;
+                }
                 if (activeUsers[key]) {
                     activeUsers[key].lastPushTime = now;
                     if (!isPlainObject(activeUsers[key].deviceLastPushTime)) {
                         activeUsers[key].deviceLastPushTime = {};
+                    }
+                    if (!isPlainObject(activeUsers[key].deviceRetryCount)) {
+                        activeUsers[key].deviceRetryCount = {};
                     }
                 }
 
@@ -4022,6 +4387,7 @@ module.exports = {
                     }
                     if (activeUsers[key] && pushTarget.deviceKey) {
                         activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                        activeUsers[key].deviceRetryCount[pushTarget.deviceKey] = 0;
                     }
                     this.sendPushNotification(
                         {
@@ -4034,15 +4400,19 @@ module.exports = {
                         },
                         title,
                         body,
-                        { type: "alarm", location: location, orderId: orderId },
+                        { type: "alarm", location: location, orderId: orderId, targetUser: username, targetStore: storeName, deviceKey: pushTarget.deviceKey },
                         YOUR_DOMAIN,
                         admin,
-                        undefined,
-                        { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers }
+                        ALARM_PUSH_TTL_SECONDS,
+                        { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db: resolvedDb, io }
                     );
                 });
             }
         });
+
+        if (staffListNeedsBroadcast && io) {
+            this.broadcastStaffList(storeName, io, storesData, activeUsers);
+        }
     },
 
     async sendDailyReport(store, transporter, options = {}) {

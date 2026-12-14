@@ -443,8 +443,14 @@ module.exports = function(context) {
             const key = `${store}_${username}`;
             const t = activeUsers[key];
             if (t) {
-                if (deviceKey && t.sessions && t.sessions[deviceKey]) {
-                    t.sessions[deviceKey].alarmReceived = true;
+                if (deviceKey) {
+                    if (!t.deviceAlarmAcked || typeof t.deviceAlarmAcked !== 'object') {
+                        t.deviceAlarmAcked = {};
+                    }
+                    t.deviceAlarmAcked[deviceKey] = true;
+                    if (t.sessions && t.sessions[deviceKey]) {
+                        t.sessions[deviceKey].alarmReceived = true;
+                    }
                 }
                 if (!t.alarmReceived || t.alarmFailed) {
                     t.alarmReceived = true;

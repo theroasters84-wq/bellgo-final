@@ -1,6 +1,6 @@
 import { DEFAULT_CATEGORIES } from './menu-presets.js';
 import { Sundromes } from './sundromes.js';
-import { PushNotifications, ShiftDuty } from './shared-utils.js?v=5';
+import { PushNotifications, ShiftDuty } from './shared-utils.js';
 
 export function initPremiumSockets(App, userData) {
     if (!window.socket) {
@@ -21,7 +21,6 @@ export function initPremiumSockets(App, userData) {
         // ✅ NEW: Send Status Immediately on Connect
         socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
-        const isNative = !!window.Capacitor;
         socket.emit('join-store', { 
             storeName: userData.store, 
             username: userData.name, 
@@ -29,11 +28,15 @@ export function initPremiumSockets(App, userData) {
             token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), 
             deviceId: devMeta.deviceId,
             platform: devMeta.platform,
-            isNative: !!window.Capacitor,
-            isAndroid: /android/i.test(navigator.userAgent),
+            isNative: devMeta.isNative,
+            isAndroid: devMeta.isAndroid,
             status: document.hidden ? 'background' : 'online'
         });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
+        if (App && typeof App.syncPushToken === 'function') {
+            App.syncPushToken({ silent: true });
+        }
 
         // ✅ ROBUST FETCH: Επαναλαμβανόμενο αίτημα ρυθμίσεων μέχρι να μας απαντήσει ο Server
         const fetchSettings = () => {
@@ -61,8 +64,9 @@ export function initPremiumSockets(App, userData) {
     // ✅ FIX: Αν είναι ήδη συνδεδεμένο, κάνε trigger το join χειροκίνητα
     if(socket.connected) {
         const devMeta = PushNotifications.getDeviceMeta();
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: /android/i.test(navigator.userAgent), status: document.hidden ? 'background' : 'online' });
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
         socket.emit('get-reservations');
     }
@@ -291,6 +295,12 @@ export function initPremiumSockets(App, userData) {
 
     socket.on('duty-status-update', (data) => {
         ShiftDuty.applyServerState(data);
+    });
+
+    socket.on('token-refresh-required', (payload) => {
+        if (App && typeof App.handleTokenRefreshRequired === 'function') {
+            App.handleTokenRefreshRequired(payload);
+        }
     });
 
     socket.on('alarm-blocked-off-duty', (data) => {

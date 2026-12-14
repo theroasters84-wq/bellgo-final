@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
+import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
 import { firebaseConfig, vapidKey, SHOW_STRIPE_PAYMENTS_UI } from './config.js';
 import { StatsUI } from './premium-stats.js?v=4';
 import { PaySystem } from './pay.js?v=4'; // ✅ Force Update
@@ -11,7 +11,7 @@ import { AdminUI } from './admin-ui.js?v=4';
 import { ReserveTable } from './reserve-table.js?v=6'; 
 import { Menu, DEFAULT_CATEGORIES, PRESET_MENUS } from './menu-presets.js?v=4'; 
 import { OrdersUI } from './premium-orders.js?v=12'; 
-import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js?v=5';
+import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js';
 import { initPremiumSockets } from './premium-sockets.js?v=13'; // ✅ Persist Fake Orders
 
 const savedSession = localStorage.getItem('bellgo_session');
@@ -27,6 +27,22 @@ let messaging = null;
 try {
     messaging = getMessaging(app);
 } catch(e) { console.warn("Firebase Messaging not supported (needs HTTPS):", e); }
+
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+        if (window.App && typeof window.App.handleServiceWorkerMessage === 'function') {
+            window.App.handleServiceWorkerMessage(event.data);
+        }
+    });
+}
+
+if (messaging) {
+    onMessage(messaging, (payload) => {
+        if (window.App && typeof window.App.handleForegroundPush === 'function') {
+            window.App.handleForegroundPush(payload);
+        }
+    });
+}
 
 // --- I18N LOGIC (FIX FOR TRANSLATIONS) ---
 const t = (key) => I18n.t(key) || key;
@@ -87,6 +103,8 @@ window.App = {
 
     hasCheckedPendingReservations: false, // ✅ NEW: Flag για έλεγχο κρατήσεων κατά την είσοδο
     staffChargeMode: false, // ✅ NEW: Staff Charge Setting
+    _lastTokenSyncAt: 0,
+    _pendingTokenRefresh: null,
     userData: userData, // ✅ Expose userData for Admin module
     ...(StatsUI || {}), // ✅ Import Statistics Logic (Safe Spread)
     ...(PaySystem || {}), // ✅ Import Pay Logic
@@ -208,13 +226,30 @@ window.App = {
         App.startHeartbeat();
         // App.requestNotifyPermission(); 
         PushNotifications.checkPermission(messaging, (token) => {
-            PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
+            App._emitSyncedAdminToken(token);
         }, false);
 
-        // ✅ NEW: Detect Background/Foreground State
+        // ✅ NEW: Detect Background/Foreground State + Περιοδικός συγχρονισμός FCM Token
         document.addEventListener('visibilitychange', () => {
             if (window.socket && window.socket.connected) {
                 window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
+            }
+            if (!document.hidden) {
+                const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
+                const staleSync = !App._lastTokenSyncAt || (Date.now() - App._lastTokenSyncAt) > 10 * 60 * 1000;
+                if (App._pendingTokenRefresh) {
+                    const req = App._pendingTokenRefresh;
+                    App._pendingTokenRefresh = null;
+                    App.syncPushToken({ silent: true, force: true, forceDelete: Boolean(req.forceDelete), invalidToken: req.invalidToken || null });
+                } else if (!hasCachedToken || staleSync) {
+                    App.syncPushToken({ silent: true });
+                }
+            }
+        });
+
+        window.addEventListener('pagehide', () => {
+            if (window.socket && window.socket.connected) {
+                window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
             }
         });
         
@@ -351,6 +386,175 @@ window.App = {
     
     connectSocket: () => {
         initPremiumSockets(window.App, userData);
+    },
+
+    _emitSyncedAdminToken: (token) => {
+        if (!token) return;
+        const devMeta = PushNotifications.getDeviceMeta();
+        App._lastTokenSyncAt = Date.now();
+        PushNotifications.syncToken({
+            token: token,
+            username: userData.name,
+            role: userData.role,
+            isNative: devMeta.isNative,
+            isAndroid: devMeta.isAndroid,
+            platform: devMeta.platform,
+            deviceId: devMeta.deviceId
+        });
+    },
+
+    syncPushToken: async (options = {}) => {
+        const now = Date.now();
+        const force = Boolean(options && (options.force || options.forceDelete || options.invalidToken || options.allowPrompt));
+        if (!force && App._lastTokenSyncAt && (now - App._lastTokenSyncAt) < 120000) {
+            return;
+        }
+        try {
+            await PushNotifications.refreshToken(messaging, (token) => {
+                App._emitSyncedAdminToken(token);
+            }, options);
+        } catch (e) {
+            console.warn("Admin Token Sync Error:", e && e.message ? e.message : e);
+        }
+    },
+
+    handleTokenRefreshRequired: (payload = {}) => {
+        const reason = payload && payload.reason ? String(payload.reason) : 'missing_token';
+        const invalidToken = (payload && typeof payload.invalidToken === 'string' && payload.invalidToken.trim())
+            ? payload.invalidToken.trim()
+            : null;
+        console.log(`🔄 [Admin Push] Token refresh requested by server (reason=${reason})`);
+
+        if (invalidToken) {
+            try {
+                if (localStorage.getItem('fcm_token') === invalidToken) {
+                    localStorage.removeItem('fcm_token');
+                }
+            } catch (e) {}
+        }
+
+        if (reason === 'token_transferred' && document.hidden) {
+            App._pendingTokenRefresh = { forceDelete: false, invalidToken: null };
+            return;
+        }
+
+        App.syncPushToken({
+            force: true,
+            forceDelete: reason === 'invalid_token',
+            invalidToken,
+            silent: true
+        });
+    },
+
+    showFallbackNotification: (title, body, orderId = '') => {
+        if (PushNotifications.isNativeDevice()) return;
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        const notifTitle = title || '🚨 ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕';
+        const notifOptions = {
+            body: body || 'Πατήστε για προβολή',
+            icon: '/admin.png',
+            badge: '/admin.png',
+            tag: 'bellgo-alarm',
+            renotify: true,
+            requireInteraction: true,
+            vibrate: [1000, 500, 1000, 500, 2000],
+            data: { url: window.location.pathname || '/manage/premium.html', type: 'alarm', orderId: orderId ? String(orderId) : '' }
+        };
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.getRegistration(window.location.href)
+                .then((reg) => reg || navigator.serviceWorker.ready)
+                .then((reg) => {
+                    if (reg && typeof reg.showNotification === 'function') {
+                        return reg.showNotification(notifTitle, notifOptions);
+                    }
+                    try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                })
+                .catch(() => {
+                    try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                });
+        } else {
+            try { new Notification(notifTitle, notifOptions); } catch (e) {}
+        }
+    },
+
+    handleForegroundPush: (payload) => {
+        console.log('🔔 [Admin] Foreground Push:', payload);
+        const data = (payload && payload.data) ? payload.data : {};
+        const notif = (payload && payload.notification) ? payload.notification : {};
+        const type = data.type || 'info';
+
+        if (type === 'logout') {
+            localStorage.removeItem('bellgo_session');
+            window.location.replace("login.html");
+            return;
+        }
+
+        if (PushNotifications.isAlarmPayload(payload)) {
+            const title = data.title || notif.title || 'ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 🍕';
+            const body = data.body || notif.body || 'Πατήστε για προβολή';
+            const socketWasConnected = Boolean(window.socket && window.socket.connected);
+
+            if (socketWasConnected) {
+                window.socket.emit('alarm-received');
+            } else {
+                PushNotifications.sendHttpAlarmAck(data, userData.store, userData.name);
+                if (window.socket && !window.socket.connected) {
+                    window.socket.connect();
+                }
+            }
+
+            if (window.AudioEngine) {
+                const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                    ? window.AudioEngine.isActivelyRinging()
+                    : Boolean(window.AudioEngine.isRinging && (
+                        (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                        window.AudioEngine.synthInterval
+                    ));
+                if (!isActivelyRinging) {
+                    window.AudioEngine.isRinging = false;
+                    window.AudioEngine.triggerAlarm(title);
+                }
+            } else {
+                const audio = new Audio('/alert.mp3');
+                audio.play().catch(() => {
+                    App.showFallbackNotification(title, body, data.orderId);
+                });
+                if (navigator.vibrate) navigator.vibrate([1000, 500, 1000]);
+            }
+
+            const bell = document.getElementById('adminBellBtn');
+            if (bell) {
+                bell.style.display = 'flex';
+                bell.innerText = '🔔 ' + title;
+            }
+
+            if (document.hidden || !socketWasConnected) {
+                App.showFallbackNotification(title, body, data.orderId);
+            }
+        }
+    },
+
+    handleServiceWorkerMessage: (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'logout') {
+            localStorage.removeItem('bellgo_session');
+            window.location.replace("login.html");
+            return;
+        }
+        if (msg.type === 'notification-click') {
+            if (window.socket && !window.socket.connected) {
+                window.socket.connect();
+            }
+            if (msg.notifType === 'alarm' && window.socket && window.socket.connected) {
+                window.socket.emit('alarm-received');
+            }
+            if (msg.orderId && Array.isArray(App.activeOrders)) {
+                const targetOrder = App.activeOrders.find(o => String(o.id) === String(msg.orderId));
+                if (targetOrder && typeof App.openOrderWindow === 'function') {
+                    App.openOrderWindow(targetOrder);
+                }
+            }
+        }
     },
     
     // ✅ NEW: Feature Check Logic (Database OR Year Hack)

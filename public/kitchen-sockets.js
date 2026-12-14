@@ -20,7 +20,6 @@ export function initKitchenSockets(App, userData) {
         // ✅ NEW: Send Status Immediately on Connect
         socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
-        const isNative = !!window.Capacitor;
         socket.emit('join-store', { 
             storeName: userData.store, 
             username: userData.name, 
@@ -28,11 +27,15 @@ export function initKitchenSockets(App, userData) {
             token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), 
             deviceId: devMeta.deviceId,
             platform: devMeta.platform,
-            isNative: !!window.Capacitor,
+            isNative: devMeta.isNative,
             isAndroid: devMeta.isAndroid,
             status: document.hidden ? 'background' : 'online'
         });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
+        if (App && typeof App.syncPushToken === 'function') {
+            App.syncPushToken({ silent: true });
+        }
 
         // ✅ NEW: Handle SoftPOS Completion
         if (App.pendingSoftPosCompletion) {
@@ -62,8 +65,9 @@ export function initKitchenSockets(App, userData) {
     // ✅ FIX: Αν είναι ήδη συνδεδεμένο, κάνε trigger το join χειροκίνητα
     if(socket.connected) {
         const devMeta = PushNotifications.getDeviceMeta();
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
+        ShiftDuty.flushPendingStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
 
@@ -231,6 +235,12 @@ export function initKitchenSockets(App, userData) {
 
     socket.on('duty-status-update', (data) => {
         ShiftDuty.applyServerState(data);
+    });
+
+    socket.on('token-refresh-required', (payload) => {
+        if (App && typeof App.handleTokenRefreshRequired === 'function') {
+            App.handleTokenRefreshRequired(payload);
+        }
     });
     
     socket.on('staff-accepted-alarm', (data) => {

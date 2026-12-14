@@ -354,12 +354,9 @@
         // ✅ FOREGROUND NOTIFICATION HANDLER
         if (messaging) {
             onMessage(messaging, (payload) => {
-                console.log('🔔 Foreground Message:', payload);
-                if (payload.data && payload.data.type === 'logout') {
-                    App.logout(true);
-                    return;
+                if (window.App && typeof window.App.handleForegroundPush === 'function') {
+                    window.App.handleForegroundPush(payload);
                 }
-                // ✅ FIX: Δεν εμφανίζουμε Notification αν είναι ανοιχτή η εφαρμογή γιατί μπλοκάρει τη δόνηση
             });
         }
 
@@ -378,6 +375,13 @@
             navigator.serviceWorker.addEventListener('message', (event) => {
                 if (event.data && event.data.type === 'logout') {
                     App.logout(true);
+                } else if (event.data && event.data.type === 'notification-click') {
+                    if (window.socket && !window.socket.connected) {
+                        window.socket.connect();
+                    }
+                    if (event.data.notifType === 'alarm' && window.socket && window.socket.connected) {
+                        window.socket.emit('alarm-received');
+                    }
                 }
             });
         }
@@ -574,6 +578,8 @@
             isChatOpen: false,
             justPaid: false, // ✅ NEW: Flag to ignore self-ringing after payment
             features: {}, // ✅ NEW: Local Features
+            _lastTokenSyncAt: 0,
+            _pendingTokenRefresh: null,
             
             // EXTRAS LOGIC
             menuData: [],
@@ -711,10 +717,28 @@
                 App.startHeartbeat();
                 App.checkNotificationPermission();
 
-                // ✅ NEW: Detect Background/Foreground State
+                // ✅ NEW: Detect Background/Foreground State + Ανανέωση FCM Token στην επιστροφή
                 document.addEventListener('visibilitychange', () => {
                     if (window.socket && window.socket.connected) {
                         window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
+                    }
+                    if (!document.hidden) {
+                        App.updateStaffNotifSettingsBtn();
+                        const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
+                        const staleSync = !App._lastTokenSyncAt || (Date.now() - App._lastTokenSyncAt) > 10 * 60 * 1000;
+                        if (App._pendingTokenRefresh) {
+                            const req = App._pendingTokenRefresh;
+                            App._pendingTokenRefresh = null;
+                            App.syncPushToken({ silent: true, force: true, forceDelete: Boolean(req.forceDelete), invalidToken: req.invalidToken || null });
+                        } else if (!hasCachedToken || staleSync) {
+                            App.syncPushToken({ silent: true });
+                        }
+                    }
+                });
+
+                window.addEventListener('pagehide', () => {
+                    if (window.socket && window.socket.connected) {
+                        window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
                     }
                 });
 
@@ -770,17 +794,32 @@
             updateStaffNotifSettingsBtn: () => {
                 const btn = document.getElementById('btnEnableStaffNotifications');
                 if (!btn) return;
-                const canShow = !window.Capacitor &&
+                const canShow = !PushNotifications.isNativeDevice() &&
                     ('Notification' in window) &&
                     Notification.permission === 'default';
                 btn.style.display = canShow ? 'block' : 'none';
             },
 
+            _emitSyncedStaffToken: (token) => {
+                if (!token) return;
+                const devMeta = PushNotifications.getDeviceMeta();
+                App._lastTokenSyncAt = Date.now();
+                PushNotifications.syncToken({
+                    token: token,
+                    username: userData.name,
+                    role: userData.role,
+                    isNative: devMeta.isNative,
+                    isAndroid: devMeta.isAndroid,
+                    platform: devMeta.platform,
+                    deviceId: devMeta.deviceId
+                });
+                App.updateStaffNotifSettingsBtn();
+            },
+
             checkNotificationPermission: () => {
                 App.updateStaffNotifSettingsBtn();
                 PushNotifications.checkPermission(messaging, (token) => {
-                    PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
-                    App.updateStaffNotifSettingsBtn();
+                    App._emitSyncedStaffToken(token);
                 }, false, { serviceWorkerRegistration: staffSwRegPromise });
             },
 
@@ -791,7 +830,7 @@
                     try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
 
                     await PushNotifications.requestPermission(messaging, (token) => {
-                        PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
+                        App._emitSyncedStaffToken(token);
                     }, { serviceWorkerRegistration: staffSwRegPromise });
 
                     App.updateStaffNotifSettingsBtn();
@@ -800,6 +839,142 @@
                         if (pillAfter) pillAfter.remove();
                     }
                 } catch (e) { console.error(e); }
+            },
+
+            syncPushToken: async (options = {}) => {
+                const now = Date.now();
+                const force = Boolean(options && (options.force || options.forceDelete || options.invalidToken || options.allowPrompt));
+                if (!force && App._lastTokenSyncAt && (now - App._lastTokenSyncAt) < 120000) {
+                    return;
+                }
+                try {
+                    await PushNotifications.refreshToken(messaging, (token) => {
+                        App._emitSyncedStaffToken(token);
+                    }, {
+                        serviceWorkerRegistration: staffSwRegPromise,
+                        ...options
+                    });
+                    App.updateStaffNotifSettingsBtn();
+                } catch (e) {
+                    console.warn("Staff Token Sync Error:", e && e.message ? e.message : e);
+                }
+            },
+
+            handleTokenRefreshRequired: (payload = {}) => {
+                const reason = payload && payload.reason ? String(payload.reason) : 'missing_token';
+                const invalidToken = (payload && typeof payload.invalidToken === 'string' && payload.invalidToken.trim())
+                    ? payload.invalidToken.trim()
+                    : null;
+                console.log(`🔄 [Staff Push] Token refresh requested by server (reason=${reason})`);
+
+                if (invalidToken) {
+                    try {
+                        if (localStorage.getItem('fcm_token') === invalidToken) {
+                            localStorage.removeItem('fcm_token');
+                        }
+                    } catch (e) {}
+                }
+
+                if (reason === 'token_transferred' && document.hidden) {
+                    App._pendingTokenRefresh = { forceDelete: false, invalidToken: null };
+                    return;
+                }
+
+                App.syncPushToken({
+                    force: true,
+                    forceDelete: reason === 'invalid_token',
+                    invalidToken,
+                    silent: true
+                });
+            },
+
+            showFallbackNotification: (title, body, orderId = '') => {
+                if (PushNotifications.isNativeDevice()) return;
+                if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+                const notifTitle = title || '📞 ΣΕ ΚΑΛΟΥΝ!';
+                const notifOptions = {
+                    body: body || 'ΑΠΑΝΤΗΣΕ ΤΩΡΑ!',
+                    icon: '/admin.png',
+                    badge: '/admin.png',
+                    tag: 'bellgo-alarm',
+                    renotify: true,
+                    requireInteraction: true,
+                    vibrate: [1000, 500, 1000, 500, 2000],
+                    data: { url: window.location.pathname || '/staff/app', type: 'alarm', orderId: orderId ? String(orderId) : '' }
+                };
+                if ('serviceWorker' in navigator) {
+                    Promise.resolve(staffSwRegPromise || navigator.serviceWorker.getRegistration(window.location.href))
+                        .then((reg) => reg || navigator.serviceWorker.ready)
+                        .then((reg) => {
+                            if (reg && typeof reg.showNotification === 'function') {
+                                return reg.showNotification(notifTitle, notifOptions);
+                            }
+                            try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                        })
+                        .catch(() => {
+                            try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                        });
+                } else {
+                    try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                }
+            },
+
+            handleForegroundPush: (payload) => {
+                console.log('🔔 [Staff] Foreground Message:', payload);
+                const data = (payload && payload.data) ? payload.data : {};
+                const notif = (payload && payload.notification) ? payload.notification : {};
+                const type = data.type || 'info';
+
+                if (type === 'logout') {
+                    App.logout(true);
+                    return;
+                }
+
+                if (PushNotifications.isAlarmPayload(payload)) {
+                    const title = data.title || notif.title || '📞 ΣΕ ΚΑΛΟΥΝ!';
+                    const body = data.body || notif.body || 'ΑΠΑΝΤΗΣΕ ΤΩΡΑ!';
+                    const socketWasConnected = Boolean(window.socket && window.socket.connected);
+
+                    if (socketWasConnected) {
+                        window.socket.emit('alarm-received');
+                    } else {
+                        PushNotifications.sendHttpAlarmAck(data, userData.store, userData.name);
+                        if (window.socket && !window.socket.connected) {
+                            window.socket.connect();
+                        }
+                    }
+
+                    if (window.AudioEngine) {
+                        const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                            ? window.AudioEngine.isActivelyRinging()
+                            : Boolean(window.AudioEngine.isRinging && (
+                                (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                                window.AudioEngine.synthInterval
+                            ));
+                        if (!isActivelyRinging) {
+                            window.AudioEngine.isRinging = false;
+                            window.AudioEngine.triggerAlarm(title);
+                        }
+                    } else {
+                        const audio = new Audio('/alert.mp3');
+                        audio.play().catch(() => {
+                            App.showFallbackNotification(title, body, data.orderId);
+                        });
+                        if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
+                    }
+
+                    const bell = document.getElementById('staffBellBtn');
+                    if (bell) {
+                        bell.style.display = 'flex';
+                        bell.innerText = `🔔 ${title}`;
+                        bell.classList.add('ringing');
+                    }
+
+                    // Διατήρηση συμπεριφοράς δόνησης σε ανοιχτό προσκήνιο: fallback notification μόνο αν είναι hidden ή κομμένο socket
+                    if (document.hidden || !socketWasConnected) {
+                        App.showFallbackNotification(title, body, data.orderId);
+                    }
+                }
             },
 
             unlockAudio: () => {
@@ -838,11 +1013,15 @@
                         token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), 
                         deviceId: devMeta.deviceId,
                         platform: devMeta.platform,
-                        isNative: !!window.Capacitor,
-                        isAndroid: /android/i.test(navigator.userAgent),
+                        isNative: devMeta.isNative,
+                        isAndroid: devMeta.isAndroid,
                         status: document.hidden ? 'background' : 'online'
                     });
                     PushNotifications.flushPendingToken(socket);
+                    ShiftDuty.flushPendingStatus(socket);
+                    if (App && typeof App.syncPushToken === 'function') {
+                        App.syncPushToken({ silent: true });
+                    }
 
                     // ✅ ROBUST FETCH: Επαναλαμβανόμενο αίτημα ρυθμίσεων μέχρι να απαντήσει ο Server
                     const fetchSettings = () => {
@@ -857,6 +1036,12 @@
 
                 socket.on('duty-status-update', (data) => {
                     ShiftDuty.applyServerState(data);
+                });
+
+                socket.on('token-refresh-required', (payload) => {
+                    if (App && typeof App.handleTokenRefreshRequired === 'function') {
+                        App.handleTokenRefreshRequired(payload);
+                    }
                 });
 
                 socket.on('reservations-update', (data) => {

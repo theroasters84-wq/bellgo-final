@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
+import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
 import { firebaseConfig, vapidKey, SHOW_STRIPE_PAYMENTS_UI } from './config.js';
 import { Sundromes } from './sundromes.js';
 import { PushNotifications, ShiftDuty, I18n } from './shared-utils.js';
@@ -24,6 +24,39 @@ try {
     messaging = getMessaging(app);
 } catch(e) { console.warn("Firebase Messaging not supported (needs HTTPS):", e); }
 
+let driverSwRegPromise = null;
+if ('serviceWorker' in navigator) {
+    if (window.__bellgoDriverSwPromise) {
+        driverSwRegPromise = window.__bellgoDriverSwPromise;
+    } else {
+        const swScope = window.location.pathname.startsWith('/staff/') ? '/staff/' : window.location.pathname;
+        driverSwRegPromise = navigator.serviceWorker.register('/sw.js', { scope: swScope })
+            .then((reg) => {
+                console.log('✅ Driver SW Registered (Module)');
+                return reg;
+            })
+            .catch((err) => {
+                console.log('❌ Driver SW Error (Module):', err);
+                return null;
+            });
+        window.__bellgoDriverSwPromise = driverSwRegPromise;
+    }
+
+    navigator.serviceWorker.addEventListener('message', (event) => {
+        if (window.App && typeof window.App.handleServiceWorkerMessage === 'function') {
+            window.App.handleServiceWorkerMessage(event.data);
+        }
+    });
+}
+
+if (messaging) {
+    onMessage(messaging, (payload) => {
+        if (window.App && typeof window.App.handleForegroundPush === 'function') {
+            window.App.handleForegroundPush(payload);
+        }
+    });
+}
+
 const t = (key) => I18n.t(key) || key;
 
 window.App = {
@@ -34,6 +67,8 @@ window.App = {
     unreadChatCount: 0, // ✅ NEW: Unread messages count
     softPosSettings: {}, // ✅ NEW: SoftPOS Settings
     features: {}, // ✅ NEW: Local Features
+    _lastTokenSyncAt: 0,
+    _pendingTokenRefresh: null,
 
     init: () => {
         // ✅ FIX: Άμεση εμφάνιση ονόματος (Cache) για να μην φαίνεται το email
@@ -53,13 +88,33 @@ window.App = {
 
         App.setupChatUI();
         App.applyFeatureVisibility();
+        ShiftDuty.syncUI();
 
         App.startHeartbeat();
 
-        // ✅ Ανίχνευση Background / Foreground State
+        // ✅ Ανίχνευση Background / Foreground State + Ανανέωση FCM Token στην επιστροφή
         document.addEventListener('visibilitychange', () => {
             if (window.socket && window.socket.connected) {
                 window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
+            }
+            if (!document.hidden) {
+                App.updateDriverNotifSettingsBtn();
+                const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
+                const staleSync = !App._lastTokenSyncAt || (Date.now() - App._lastTokenSyncAt) > 10 * 60 * 1000;
+                if (App._pendingTokenRefresh) {
+                    const req = App._pendingTokenRefresh;
+                    App._pendingTokenRefresh = null;
+                    App.syncPushToken({ silent: true, force: true, forceDelete: Boolean(req.forceDelete), invalidToken: req.invalidToken || null });
+                } else if (!hasCachedToken || staleSync) {
+                    App.syncPushToken({ silent: true });
+                }
+            }
+        });
+
+        // ✅ Άμεση δήλωση background σε pagehide (iOS / mobile switch to Google Maps)
+        window.addEventListener('pagehide', () => {
+            if (window.socket && window.socket.connected) {
+                window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
             }
         });
 
@@ -75,9 +130,7 @@ window.App = {
         App.setupDriverSettingsExit();
         App.setupDriverSettings();
 
-        PushNotifications.requestPermission(messaging, (token) => {
-            PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role || 'driver', isNative: !!window.Capacitor });
-        });
+        App.checkNotificationPermission();
         
         // ✅ NEW: Start Shift Screen (Audio Unlock)
         if (!document.getElementById('startScreen')) {
@@ -100,6 +153,268 @@ window.App = {
         if(window.KeepAlive) window.KeepAlive.init();
     },
 
+    updateDriverNotifSettingsBtn: () => {
+        const btn = document.getElementById('btnEnableDriverNotifications');
+        if (!btn) return;
+        const canShow = !PushNotifications.isNativeDevice() &&
+            ('Notification' in window) &&
+            Notification.permission === 'default';
+        btn.style.display = canShow ? 'block' : 'none';
+    },
+
+    _emitSyncedDriverToken: (token) => {
+        if (!token) return;
+        const devMeta = PushNotifications.getDeviceMeta();
+        App._lastTokenSyncAt = Date.now();
+        PushNotifications.syncToken({
+            token: token,
+            username: userData.name,
+            role: userData.role || 'driver',
+            isNative: devMeta.isNative,
+            isAndroid: devMeta.isAndroid,
+            platform: devMeta.platform,
+            deviceId: devMeta.deviceId
+        });
+        App.updateDriverNotifSettingsBtn();
+    },
+
+    checkNotificationPermission: () => {
+        App.updateDriverNotifSettingsBtn();
+        PushNotifications.checkPermission(messaging, (token) => {
+            App._emitSyncedDriverToken(token);
+        }, false, { serviceWorkerRegistration: driverSwRegPromise });
+    },
+
+    requestNotifyPermission: async () => {
+        try {
+            const existingPill = document.getElementById('desktopNotifOptIn');
+            if (existingPill) existingPill.remove();
+            const existingReq = document.getElementById('notifPermRequest');
+            if (existingReq) existingReq.remove();
+            try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
+
+            await PushNotifications.requestPermission(messaging, (token) => {
+                App._emitSyncedDriverToken(token);
+            }, { serviceWorkerRegistration: driverSwRegPromise });
+
+            App.updateDriverNotifSettingsBtn();
+        } catch (e) { console.error("Driver Notification Permission Error:", e); }
+    },
+
+    syncPushToken: async (options = {}) => {
+        const now = Date.now();
+        const force = Boolean(options && (options.force || options.forceDelete || options.invalidToken || options.allowPrompt));
+        if (!force && App._lastTokenSyncAt && (now - App._lastTokenSyncAt) < 120000) {
+            return;
+        }
+        try {
+            await PushNotifications.refreshToken(messaging, (token) => {
+                App._emitSyncedDriverToken(token);
+            }, {
+                serviceWorkerRegistration: driverSwRegPromise,
+                ...options
+            });
+            App.updateDriverNotifSettingsBtn();
+        } catch (e) {
+            console.warn("Driver Token Sync Error:", e && e.message ? e.message : e);
+        }
+    },
+
+    handleTokenRefreshRequired: (payload = {}) => {
+        const reason = payload && payload.reason ? String(payload.reason) : 'missing_token';
+        const invalidToken = (payload && typeof payload.invalidToken === 'string' && payload.invalidToken.trim())
+            ? payload.invalidToken.trim()
+            : null;
+        console.log(`🔄 [Driver Push] Token refresh requested by server (reason=${reason})`);
+
+        if (invalidToken) {
+            try {
+                if (localStorage.getItem('fcm_token') === invalidToken) {
+                    localStorage.removeItem('fcm_token');
+                }
+            } catch (e) {}
+        }
+
+        // Αν το token μεταφέρθηκε σε άλλον χρήστη ενώ είμαστε στο background, περιμένουμε να επιστρέψει στο προσκήνιο
+        if (reason === 'token_transferred' && document.hidden) {
+            App._pendingTokenRefresh = { forceDelete: false, invalidToken: null };
+            return;
+        }
+
+        App.syncPushToken({
+            force: true,
+            forceDelete: reason === 'invalid_token',
+            invalidToken,
+            silent: true
+        });
+    },
+
+    showFallbackNotification: (title, body, orderId = '') => {
+        if (PushNotifications.isNativeDevice()) return;
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        const notifTitle = title || '🚨 ΝΕΑ ΔΙΑΝΟΜΗ 🛵';
+        const notifOptions = {
+            body: body || 'Πατήστε για αποδοχή',
+            icon: '/admin.png',
+            badge: '/admin.png',
+            tag: 'bellgo-alarm',
+            renotify: true,
+            requireInteraction: true,
+            vibrate: [1000, 500, 1000, 500, 2000],
+            data: { url: window.location.pathname || '/staff/driver', type: 'alarm', orderId: orderId ? String(orderId) : '' }
+        };
+        if ('serviceWorker' in navigator) {
+            Promise.resolve(driverSwRegPromise || navigator.serviceWorker.getRegistration(window.location.href))
+                .then((reg) => reg || navigator.serviceWorker.ready)
+                .then((reg) => {
+                    if (reg && typeof reg.showNotification === 'function') {
+                        return reg.showNotification(notifTitle, notifOptions);
+                    }
+                    try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                })
+                .catch(() => {
+                    try { new Notification(notifTitle, notifOptions); } catch (e) {}
+                });
+        } else {
+            try { new Notification(notifTitle, notifOptions); } catch (e) {}
+        }
+    },
+
+    handleIncomingAlarm: (data = {}) => {
+        const source = (data && data.source) ? data.source : 'ΑΝΑΘΕΣΗ 🛵';
+        const body = (data && data.location) ? data.location : 'ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ';
+
+        // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
+        if (window.AudioEngine) {
+            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                ? window.AudioEngine.isActivelyRinging()
+                : Boolean(window.AudioEngine.isRinging && (
+                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                    window.AudioEngine.synthInterval
+                ));
+            if (!isActivelyRinging) {
+                window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
+                window.AudioEngine.triggerAlarm(source);
+            } else if (document.hidden) {
+                window.AudioEngine.sendNotification(source);
+            }
+        } else {
+            // ✅ FIX: Try file, fallback to Synth & Notification if missing/blocked
+            const audio = new Audio('/alert.mp3');
+            audio.play().catch(e => {
+                console.error("Audio Play Error (Using Synth):", e);
+                let synthPlayed = false;
+                try {
+                    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+                    if (AudioContextCtor) {
+                        const ctx = new AudioContextCtor();
+                        if (ctx.state === 'running') {
+                            const osc = ctx.createOscillator();
+                            const gain = ctx.createGain();
+                            osc.type = 'square';
+                            osc.frequency.setValueAtTime(600, ctx.currentTime);
+                            gain.gain.setValueAtTime(0.5, ctx.currentTime);
+                            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
+                            osc.connect(gain);
+                            gain.connect(ctx.destination);
+                            osc.start();
+                            osc.stop(ctx.currentTime + 0.5);
+                            synthPlayed = true;
+                        }
+                    }
+                } catch(err){}
+                if (!synthPlayed || document.hidden) {
+                    App.showFallbackNotification(`🚨 ${source}`, body, data && data.orderId);
+                }
+            });
+            if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
+            if (document.hidden) {
+                App.showFallbackNotification(`🚨 ${source}`, body, data && data.orderId);
+            }
+        }
+
+        // Εμφάνιση κουμπιού
+        const bell = document.getElementById('driverBellBtn');
+        if (bell) {
+            bell.style.display = 'flex';
+            bell.classList.add('ringing');
+            bell.innerText = data && data.source ? `🔔 ${data.source}` : "🔔";
+        }
+
+        // ✅ SHOW OVERLAY INFO ONLY IF LOCKED
+        const fakeLock = document.getElementById('fakeLockOverlay');
+        const overlay = document.getElementById('alarmOverlay');
+        if (overlay && fakeLock && fakeLock.style.display === 'flex') {
+            overlay.style.display = 'flex';
+            const text = document.getElementById('alarmText');
+            if (text && data && data.source) text.innerText = data.source;
+        }
+    },
+
+    handleForegroundPush: (payload) => {
+        console.log('🔔 [Driver] Foreground Push:', payload);
+        const data = (payload && payload.data) ? payload.data : {};
+        const notif = (payload && payload.notification) ? payload.notification : {};
+        const type = data.type || 'info';
+
+        if (type === 'logout') {
+            App.logout(true);
+            return;
+        }
+
+        const title = data.title || notif.title || 'ΝΕΑ ΔΙΑΝΟΜΗ 🛵';
+        const body = data.body || notif.body || 'Νέα παραγγελία για διανομή!';
+        const combined = `${title} ${body}`.toLowerCase();
+        const isAlarm = type === 'alarm' || combined.includes('διανομ') || combined.includes('παραγγελ') || combined.includes('alarm');
+
+        if (isAlarm) {
+            if (window.socket && window.socket.connected) {
+                window.socket.emit('alarm-received');
+            } else {
+                // Socket εκτός σύνδεσης -> άμεσο HTTP ACK + επανασύνδεση
+                const targetStore = data.targetStore || userData.store;
+                const targetUser = data.targetUser || userData.name;
+                if (targetStore && targetUser) {
+                    const devParam = data.deviceKey ? `&deviceKey=${encodeURIComponent(data.deviceKey)}` : '';
+                    fetch(`/api/ack-alarm?store=${encodeURIComponent(targetStore)}&username=${encodeURIComponent(targetUser)}${devParam}`).catch(() => {});
+                }
+                if (window.socket && !window.socket.connected) {
+                    window.socket.connect();
+                }
+            }
+
+            App.handleIncomingAlarm({ source: title, location: body, orderId: data.orderId, fromPush: true });
+
+            if (document.hidden) {
+                App.showFallbackNotification(title, body, data.orderId);
+            }
+        }
+    },
+
+    handleServiceWorkerMessage: (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'logout') {
+            App.logout(true);
+            return;
+        }
+        if (msg.type === 'notification-click') {
+            if (window.socket && !window.socket.connected) {
+                window.socket.connect();
+            }
+            if (msg.notifType === 'alarm') {
+                if (window.socket && window.socket.connected) {
+                    window.socket.emit('alarm-received');
+                }
+                const bell = document.getElementById('driverBellBtn');
+                if (bell && bell.style.display === 'none') {
+                    bell.style.display = 'flex';
+                    bell.classList.add('ringing');
+                    bell.innerText = '🔔 ΑΝΑΘΕΣΗ 🛵';
+                }
+            }
+        }
+    },
+
     unlockAudio: () => {
         if(window.AudioEngine) {
             window.AudioEngine.init();
@@ -114,6 +429,13 @@ window.App = {
         const sc = document.getElementById('startScreen');
         if(sc) sc.style.display = 'none';
         ShiftDuty.setStatus('on_duty');
+
+        // ✅ User-Gesture Push Opt-in / Sync με το πάτημα "ΕΝΑΡΞΗ ΒΑΡΔΙΑΣ"
+        if (!PushNotifications.isNativeDevice() && ('Notification' in window) && Notification.permission === 'default') {
+            App.requestNotifyPermission();
+        } else {
+            App.syncPushToken({ silent: true, force: true });
+        }
     },
 
     // ✅ NEW: Feature Check Logic
@@ -147,7 +469,7 @@ window.App = {
         
         const btnSettings = document.getElementById('btnSettings');
         if (btnSettings) {
-            btnSettings.style.display = hasChat ? 'flex' : 'none';
+            btnSettings.style.display = (hasChat || hasManager || hasDelivery) ? 'flex' : 'none';
         }
         
         // Αν έχουμε ΜΟΝΟ Chat (Συνδρομή 1), κρύβουμε τυχόν άλλα στοιχεία αν υπάρχουν
@@ -409,8 +731,10 @@ window.App = {
         window.socket.emit('charge-order-to-staff', { orderId: id, staffName: userData.name, amount: total, method: method });
     },
     
-    logout: () => { 
-        if(window.socket) window.socket.emit('manual-logout', { deviceId: PushNotifications.getDeviceId(), token: localStorage.getItem('fcm_token') || null });
+    logout: (isRemote = false) => { 
+        if (!isRemote && window.socket) {
+            window.socket.emit('manual-logout', { deviceId: PushNotifications.getDeviceId(), token: localStorage.getItem('fcm_token') || null });
+        }
         setTimeout(() => {
             localStorage.removeItem('bellgo_session'); 
             window.location.replace("login.html"); 
@@ -488,12 +812,16 @@ window.App = {
     // ✅ NEW: ACCEPT ALARM FUNCTION
     acceptAlarm: () => {
         if(window.AudioEngine) window.AudioEngine.stopAlarm(); 
+        const overlay = document.getElementById('alarmOverlay');
+        if (overlay) overlay.style.display = 'none';
         const bell = document.getElementById('driverBellBtn');
         if(bell) {
             bell.style.display = 'none';
             bell.classList.remove('ringing');
         }
-        window.socket.emit('alarm-accepted', { store: userData.store, username: userData.name });
+        if (window.socket) {
+            window.socket.emit('alarm-accepted', { store: userData.store, username: userData.name });
+        }
     },
 
     // ✅ NEW: Trigger SoftPOS App

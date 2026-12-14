@@ -40,13 +40,16 @@ module.exports = function(context) {
 
             const resolvedRole = Logic.normalizeRole(data.role, 'waiter');
             const isCustomer = resolvedRole === 'customer';
-            const incomingToken = (typeof data.token === 'string' && data.token.trim()) ? data.token.trim() : null;
+            const rawIncomingToken = (typeof data.token === 'string' && data.token.trim()) ? data.token.trim() : null;
+            const incomingTokenInvalid = Boolean(!isCustomer && rawIncomingToken && Logic.isRecentlyInvalidatedToken(rawIncomingToken));
+            const incomingToken = incomingTokenInvalid ? null : rawIncomingToken;
+            const isWebView = Logic.isAndroidWebViewSocket(socket);
             const deviceKey = !isCustomer
                 ? Logic.resolveDeviceKey({
                     deviceId: data.deviceId,
                     token: incomingToken,
-                    isNative: data.isNative,
-                    isAndroid: data.isAndroid,
+                    isNative: Boolean(data.isNative) || isWebView,
+                    isAndroid: Boolean(data.isAndroid) || isWebView,
                     socket
                 })
                 : `cust:${socket.id}`;
@@ -86,8 +89,9 @@ module.exports = function(context) {
 
             const store = storesData[storeName];
             const key = `${storeName}_${username}`;
+            const now = Date.now();
             const prevUser = activeUsers[key];
-            const wasRinging = prevUser?.isRinging || false;
+            const wasRinging = Boolean(prevUser && prevUser.isRinging && (!prevUser.ringExpiresAt || now < prevUser.ringExpiresAt));
             const prevSession = (!isCustomer && prevUser && prevUser.sessions) ? prevUser.sessions[deviceKey] : null;
             const persistedDevice = (!isCustomer && store?.staffDevices?.[username]?.devices) ? store.staffDevices[username].devices[deviceKey] : null;
             const staffTokenEntry = !isCustomer ? store?.staffTokens?.[username] : null;
@@ -101,18 +105,29 @@ module.exports = function(context) {
                 : (prevSession && prevSession.status === 'background'
                     ? 'background'
                     : (prevUser && !prevSession && prevUser.status === 'background' ? 'background' : "online"));
-            const resolvedIsNative = data.isNative !== undefined
-                ? Boolean(data.isNative)
-                : Boolean(prevSession?.isNative || persistedDevice?.isNative || staffTokenEntry?.isNative);
-            const resolvedIsAndroid = data.isAndroid !== undefined
+            const effectiveCandidateToken = incomingToken || existingToken;
+            const preservedNative = Boolean(
+                isWebView ||
+                (prevSession && prevSession.isNative && (!incomingToken || !prevSession.fcmToken || prevSession.fcmToken === incomingToken)) ||
+                (persistedDevice && persistedDevice.isNative && (!incomingToken || !persistedDevice.token || persistedDevice.token === incomingToken)) ||
+                (!isCustomer && effectiveCandidateToken && Logic.findNativeFlagForToken(store, username, effectiveCandidateToken))
+            );
+            const resolvedIsNative = (data.isNative !== undefined ? Boolean(data.isNative) : Boolean(prevSession?.isNative || persistedDevice?.isNative || staffTokenEntry?.isNative))
+                || preservedNative;
+            const resolvedIsAndroid = (data.isAndroid !== undefined
                 ? Boolean(data.isAndroid)
-                : (prevSession?.isAndroid !== undefined ? prevSession.isAndroid : (persistedDevice?.isAndroid !== undefined ? persistedDevice.isAndroid : prevUser?.isAndroid));
-            const resolvedPlatform = (typeof data.platform === 'string' && data.platform.trim())
-                ? data.platform.trim()
-                : (resolvedIsNative ? 'native-android' : (resolvedIsAndroid ? 'web-mobile' : 'unknown'));
+                : (prevSession?.isAndroid !== undefined ? prevSession.isAndroid : (persistedDevice?.isAndroid !== undefined ? persistedDevice.isAndroid : prevUser?.isAndroid)))
+                || resolvedIsNative;
+            const resolvedPlatform = (resolvedIsNative && (!data.platform || data.platform === 'unknown' || data.platform === 'web-android' || data.platform === 'web-mobile'))
+                ? 'native-android'
+                : ((typeof data.platform === 'string' && data.platform.trim())
+                    ? data.platform.trim()
+                    : (resolvedIsNative ? 'native-android' : (resolvedIsAndroid ? 'web-mobile' : 'unknown')));
             const existingRingSource = wasRinging ? (prevUser?.ringSource || null) : null;
             const existingRingLocation = wasRinging ? (prevUser?.ringLocation || null) : null;
-            const now = Date.now();
+            const existingRingIsDirect = wasRinging ? Boolean(prevUser?.ringIsDirect) : false;
+            const existingRingForce = wasRinging ? Boolean(prevUser?.ringForce) : false;
+            const existingRingOrderId = wasRinging ? (prevUser?.ringOrderId || null) : null;
 
             if (isCustomer) {
                 activeUsers[key] = {
@@ -159,6 +174,13 @@ module.exports = function(context) {
                     store,
                     now
                 });
+
+                if (incomingTokenInvalid || !resolvedToken) {
+                    socket.emit('token-refresh-required', {
+                        reason: incomingTokenInvalid ? 'invalid_token' : 'missing_token',
+                        invalidToken: incomingTokenInvalid ? rawIncomingToken : null
+                    });
+                }
 
                 if (store) {
                     const upsertResult = Logic.upsertStaffDevice({
@@ -214,12 +236,15 @@ module.exports = function(context) {
                 Logic.broadcastStaffList(storeName, io, storesData, activeUsers);
             }
             if (wasRinging) {
-                const dutyCheck = !isCustomer ? Logic.evaluateUserDutyState(store, username, activeUsers[key], now) : { canReceiveBroadcastPush: true };
-                if (dutyCheck.canReceiveBroadcastPush) {
-                    socket.emit('ring-bell', {
+                const dutyCheck = !isCustomer ? Logic.evaluateUserDutyState(store, username, activeUsers[key], now) : { canReceiveBroadcastPush: true, canReceiveDirectAlarm: true };
+                const canDeliverRing = isCustomer || existingRingForce || (existingRingIsDirect ? dutyCheck.canReceiveDirectAlarm : dutyCheck.canReceiveBroadcastPush);
+                if (canDeliverRing) {
+                    const ringPayload = {
                         source: existingRingSource || "ΣΥΣΤΗΜΑ",
                         location: existingRingLocation || "ΕΠΑΝΑΦΟΡΑ"
-                    });
+                    };
+                    if (existingRingOrderId) ringPayload.orderId = existingRingOrderId;
+                    socket.emit('ring-bell', ringPayload);
                 }
             }
           } catch (e) {
@@ -251,6 +276,11 @@ module.exports = function(context) {
             const tokenValue = (typeof rawTokenValue === 'string' && rawTokenValue.trim()) ? rawTokenValue.trim() : null;
             if (!tokenValue) return;
 
+            if (Logic.isRecentlyInvalidatedToken(tokenValue)) {
+                socket.emit('token-refresh-required', { reason: 'invalid_token', invalidToken: tokenValue });
+                return;
+            }
+
             const requestedUsername = isObj ? (data.username || '').trim() : (socket.username || '').trim();
             const safeUsername = Logic.isAdminRole(socket.role)
                 ? (requestedUsername || socket.username || '').trim()
@@ -260,10 +290,11 @@ module.exports = function(context) {
             const key = `${socket.store}_${safeUsername}`;
             const socketNormalizedRole = Logic.normalizeRole(socket.role, 'waiter');
             let currentRole = socketNormalizedRole;
+            const isWebView = Logic.isAndroidWebViewSocket(socket);
             const hasExplicitIsNative = isObj && typeof data.isNative === 'boolean';
-            let currentIsNative = hasExplicitIsNative ? data.isNative : false;
+            let currentIsNative = (hasExplicitIsNative ? data.isNative : false) || isWebView;
             const hasExplicitIsAndroid = isObj && typeof data.isAndroid === 'boolean';
-            let currentIsAndroid = hasExplicitIsAndroid ? data.isAndroid : currentIsNative;
+            let currentIsAndroid = (hasExplicitIsAndroid ? data.isAndroid : currentIsNative) || isWebView;
             const incomingDeviceId = isObj ? data.deviceId : null;
             const incomingPlatform = (isObj && typeof data.platform === 'string' && data.platform.trim()) ? data.platform.trim() : 'unknown';
             const isSelfSocket = (safeUsername === socket.username);
@@ -281,23 +312,35 @@ module.exports = function(context) {
                 currentRole = Logic.normalizeRole(activeUsers[key].role, socketNormalizedRole);
                 const existingSess = activeUsers[key].sessions && activeUsers[key].sessions[deviceKey];
                 if (!hasExplicitIsNative) {
-                    currentIsNative = existingSess ? Boolean(existingSess.isNative) : Boolean(activeUsers[key].isNative);
+                    currentIsNative = currentIsNative || (existingSess ? Boolean(existingSess.isNative) : Boolean(activeUsers[key].isNative));
+                } else if (existingSess && existingSess.isNative && (!existingSess.fcmToken || existingSess.fcmToken === tokenValue)) {
+                    currentIsNative = true;
                 }
                 if (!hasExplicitIsAndroid) {
-                    currentIsAndroid = existingSess ? Boolean(existingSess.isAndroid) : Boolean(activeUsers[key].isAndroid || currentIsNative);
+                    currentIsAndroid = currentIsAndroid || (existingSess ? Boolean(existingSess.isAndroid) : Boolean(activeUsers[key].isAndroid || currentIsNative));
                 }
             }
 
             if (store) {
                 const existingLegacy = store.staffTokens && store.staffTokens[safeUsername];
                 const existingRecord = store.staffDevices && store.staffDevices[safeUsername];
+                const existingDev = existingRecord && existingRecord.devices && existingRecord.devices[deviceKey];
                 if (!activeUsers[key] && (existingRecord || existingLegacy)) {
                     currentRole = Logic.normalizeRole((existingRecord && existingRecord.role) || (existingLegacy && existingLegacy.role), socketNormalizedRole);
                     if (!hasExplicitIsNative) {
-                        const existingDev = existingRecord && existingRecord.devices && existingRecord.devices[deviceKey];
-                        currentIsNative = existingDev ? Boolean(existingDev.isNative) : Boolean(existingLegacy && existingLegacy.isNative);
+                        currentIsNative = currentIsNative || (existingDev ? Boolean(existingDev.isNative) : Boolean(existingLegacy && existingLegacy.isNative));
                     }
                 }
+                // Προστασία isNative: true αν το ίδιο deviceKey ή το ίδιο token είναι ήδη καταχωρημένο ως native
+                if (
+                    (existingDev && existingDev.isNative && (!existingDev.token || existingDev.token === tokenValue)) ||
+                    Logic.findNativeFlagForToken(store, safeUsername, tokenValue)
+                ) {
+                    currentIsNative = true;
+                }
+            }
+            if (currentIsNative) {
+                currentIsAndroid = true;
             }
 
             if (isObj && data.role) {
@@ -353,7 +396,7 @@ module.exports = function(context) {
                     const targetSess = activeUsers[key].sessions[deviceKey];
                     if (targetSess) {
                         targetSess.fcmToken = tokenValue;
-                        targetSess.isNative = Boolean(currentIsNative);
+                        targetSess.isNative = Boolean(targetSess.isNative || currentIsNative);
                     }
                     activeUsers[key].fcmToken = tokenValue;
                     Logic.recomputeActiveUserAggregate(activeUsers[key]);
@@ -489,28 +532,21 @@ module.exports = function(context) {
                 }
             }
             
-            if (!t && store) {
-                const devRecord = store.staffDevices && store.staffDevices[tName];
-                const tokenData = store.staffTokens && store.staffTokens[tName];
-                if (devRecord || tokenData) {
-                    const resolvedRole = Logic.normalizeRole((devRecord && devRecord.role) || (tokenData && tokenData.role), 'waiter');
-                    activeUsers[key] = {
-                        store: socket.store, username: tName, role: resolvedRole, socketId: null,
-                        fcmToken: (tokenData && tokenData.token) || null, status: 'offline', lastSeen: now,
-                        isRinging: false, isNative: Boolean(tokenData && tokenData.isNative),
-                        sessions: {}, deviceLastPushTime: {}
-                    };
-                    t = activeUsers[key];
-                }
-            }
+            t = Logic.hydrateRingingStaffUser(activeUsers, {
+                storeName: socket.store,
+                store,
+                username: tName,
+                source,
+                location: source,
+                ringTitle: "📞 ΣΕ ΚΑΛΟΥΝ!",
+                ringBody: `Ο ${source} σε ζητάει!`,
+                orderId: null,
+                isDirect: true,
+                force,
+                now
+            });
             
             if (t) {
-                t.isRinging = true;
-                t.ringStartTime = now;
-                t.alarmReceived = false;
-                t.alarmFailed = false;
-                t.ringSource = source;
-                t.ringLocation = source;
                 Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
                 Logic.emitToUserSockets(io, t, 'ring-bell', { source: source, location: source });
             } 
@@ -526,10 +562,14 @@ module.exports = function(context) {
                 if (targets.length > 0 && t) {
                     t.lastPushTime = now;
                     if (!t.deviceLastPushTime) t.deviceLastPushTime = {};
+                    if (!t.deviceRetryCount) t.deviceRetryCount = {};
                 }
                 targets.forEach((pushTarget) => {
                     if (pushTarget.session) pushTarget.session.lastPushTime = now;
-                    if (t && pushTarget.deviceKey) t.deviceLastPushTime[pushTarget.deviceKey] = now;
+                    if (t && pushTarget.deviceKey) {
+                        t.deviceLastPushTime[pushTarget.deviceKey] = now;
+                        t.deviceRetryCount[pushTarget.deviceKey] = 0;
+                    }
                     Logic.sendPushNotification(
                         {
                             fcmToken: pushTarget.fcmToken,
@@ -541,11 +581,11 @@ module.exports = function(context) {
                         },
                         "📞 ΣΕ ΚΑΛΟΥΝ!",
                         `Ο ${source} σε ζητάει!`,
-                        { type: "alarm", location: source, targetUser: tName, targetStore: socket.store },
+                        { type: "alarm", location: source, targetUser: tName, targetStore: socket.store, deviceKey: pushTarget.deviceKey },
                         YOUR_DOMAIN,
                         admin,
-                        10,
-                        { storeName: socket.store, username: tName, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                        Logic.ALARM_PUSH_TTL_SECONDS,
+                        { storeName: socket.store, username: tName, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
                     );
                 });
             } 
@@ -556,8 +596,14 @@ module.exports = function(context) {
             const key = `${socket.store}_${socket.username}`;
             const t = activeUsers[key];
             if (t) {
-                if (t.sessions && socket.deviceKey && t.sessions[socket.deviceKey]) {
-                    t.sessions[socket.deviceKey].alarmReceived = true;
+                if (!t.deviceAlarmAcked || typeof t.deviceAlarmAcked !== 'object') {
+                    t.deviceAlarmAcked = {};
+                }
+                if (socket.deviceKey) {
+                    t.deviceAlarmAcked[socket.deviceKey] = true;
+                    if (t.sessions && t.sessions[socket.deviceKey]) {
+                        t.sessions[socket.deviceKey].alarmReceived = true;
+                    }
                 }
                 if (!t.alarmReceived || t.alarmFailed) {
                     t.alarmReceived = true;
@@ -571,11 +617,7 @@ module.exports = function(context) {
             const store = getMyStore(); 
             if (!store || !Logic.isStaffRole(socket.role)) return;
             Object.values(activeUsers).filter(u => u.store === socket.store && Logic.isStaffRole(u.role)).forEach(u => {
-                u.isRinging = false;
-                u.alarmFailed = false;
-                u.alarmReceived = false;
-                u.ringSource = null;
-                u.ringLocation = null;
+                Logic.clearUserRingingState(u);
                 Logic.emitToUserSockets(io, u, 'stop-bell');
             });
             Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
@@ -596,11 +638,7 @@ module.exports = function(context) {
             }
             if (userKey) {
                 const user = activeUsers[userKey];
-                user.isRinging = false;
-                user.alarmFailed = false;
-                user.alarmReceived = false;
-                user.ringSource = null;
-                user.ringLocation = null;
+                Logic.clearUserRingingState(user);
                 // Σταματάει αμέσως τον ήχο και στις υπόλοιπες συσκευές του ίδιου χρήστη
                 Logic.emitToUserSockets(io, user, 'stop-bell', undefined, socket.id);
                 io.to(user.store).emit('staff-accepted-alarm', { username: user.username });
@@ -624,11 +662,7 @@ module.exports = function(context) {
             }
             if (userKey) {
                 const user = activeUsers[userKey];
-                user.isRinging = false;
-                user.alarmFailed = false;
-                user.alarmReceived = false;
-                user.ringSource = null;
-                user.ringLocation = null;
+                Logic.clearUserRingingState(user);
                 Logic.emitToUserSockets(io, user, 'stop-bell', undefined, socket.id);
                 io.to(user.store).emit('staff-coming', { username: user.username }); // Emit the new event
                 Logic.broadcastStaffList(user.store, io, storesData, activeUsers);
@@ -782,6 +816,10 @@ module.exports = function(context) {
                     user.status = 'offline';
                 }
                 if (Logic.isStaffRole(user.role)) {
+                    const store = storesData[socket.store];
+                    if (store && devKey) {
+                        Logic.persistStaffDeviceLastSeen(socket.store, store, socket.username, devKey, db, admin, { force: true });
+                    }
                     Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
                 }
             }
@@ -817,6 +855,14 @@ module.exports = function(context) {
                 console.log(`[🔌 DISCONNECT] Ο ${user.username} αποσυνδέθηκε! Status: ${prevStatus} -> ${user.status}`);
             }
 
+            if (Logic.isStaffRole(user.role) && user.store) {
+                const store = storesData[user.store];
+                const resolvedDevKey = deviceKey || socket.deviceKey || null;
+                if (store && resolvedDevKey) {
+                    Logic.persistStaffDeviceLastSeen(user.store, store, user.username, resolvedDevKey, db, admin, { force: true });
+                }
+            }
+
             if (user.status !== prevStatus && Logic.isStaffRole(user.role)) {
                 Logic.broadcastStaffList(user.store, io, storesData, activeUsers);
             }
@@ -849,6 +895,7 @@ module.exports = function(context) {
                         isRinging: false, isNative: false
                     };
                 } else {
+                    const isWebView = Logic.isAndroidWebViewSocket(socket);
                     const recoveredUser = Logic.upsertActiveUserSession(activeUsers, {
                         storeName: socket.store,
                         username: socket.username,
@@ -857,9 +904,9 @@ module.exports = function(context) {
                         deviceKey,
                         fcmToken: persistedDev?.token || staffTokenEntry?.token || null,
                         status: recoveredStatus,
-                        isNative: Boolean(persistedDev?.isNative ?? staffTokenEntry?.isNative),
-                        isAndroid: Boolean(persistedDev?.isAndroid ?? persistedDev?.isNative ?? staffTokenEntry?.isNative),
-                        platform: persistedDev?.platform || 'unknown',
+                        isNative: Boolean(persistedDev?.isNative ?? staffTokenEntry?.isNative) || isWebView,
+                        isAndroid: Boolean(persistedDev?.isAndroid ?? persistedDev?.isNative ?? staffTokenEntry?.isNative) || isWebView,
+                        platform: persistedDev?.platform || (isWebView ? 'native-android' : 'unknown'),
                         store,
                         now
                     });
@@ -897,6 +944,7 @@ module.exports = function(context) {
 
                 if (!sess) {
                     const persistedDev = store?.staffDevices?.[socket.username]?.devices?.[deviceKey] || null;
+                    const isWebView = Logic.isAndroidWebViewSocket(socket);
                     Logic.upsertActiveUserSession(activeUsers, {
                         storeName: socket.store,
                         username: socket.username,
@@ -905,9 +953,9 @@ module.exports = function(context) {
                         deviceKey,
                         fcmToken: persistedDev?.token || null,
                         status: clientStatus,
-                        isNative: Boolean(persistedDev?.isNative),
-                        isAndroid: Boolean(persistedDev?.isAndroid),
-                        platform: persistedDev?.platform || 'unknown',
+                        isNative: Boolean(persistedDev?.isNative) || isWebView,
+                        isAndroid: Boolean(persistedDev?.isAndroid) || isWebView,
+                        platform: persistedDev?.platform || (isWebView ? 'native-android' : 'unknown'),
                         store,
                         now
                     });
@@ -924,9 +972,9 @@ module.exports = function(context) {
                     Logic.recomputeActiveUserAggregate(user);
                 }
 
-                // Ενημέρωση lastSeenAt στο persisted device (in-memory, χωρίς περιττό Firestore write κάθε 3s)
-                if (store?.staffDevices?.[socket.username]?.devices?.[deviceKey]) {
-                    store.staffDevices[socket.username].devices[deviceKey].lastSeenAt = now;
+                // Ενημέρωση lastSeenAt στο persisted device (throttled Firestore persist ανά 20 λεπτά ώστε να μη χάνεται μετά από server restart)
+                if (store) {
+                    Logic.persistStaffDeviceLastSeen(socket.store, store, socket.username, deviceKey, db, admin, { force: false, now });
                 }
 
                 // Auto-resume από αυτόματο off_duty όταν επανέρχεται online
@@ -967,14 +1015,17 @@ module.exports = function(context) {
                 }
             }
 
-            // ✅ NEW: Smart Heartbeat - Αν ο χρήστης πρέπει να χτυπάει (και είναι on_duty), του ξαναστέλνουμε το σήμα διατηρώντας το αρχικό source/location!
-            if (user.isRinging) {
-                const dutyCheck = (!isCustomer && store) ? Logic.evaluateUserDutyState(store, socket.username, user, now) : { canReceiveBroadcastPush: true };
-                if (dutyCheck.canReceiveBroadcastPush) {
+            // ✅ NEW: Smart Heartbeat - Αν ο χρήστης πρέπει να χτυπάει (και επιτρέπεται από duty/direct/force), του ξαναστέλνουμε το σήμα διατηρώντας το αρχικό source/location!
+            if (user.isRinging && (!user.ringExpiresAt || now < user.ringExpiresAt)) {
+                const dutyCheck = (!isCustomer && store) ? Logic.evaluateUserDutyState(store, socket.username, user, now) : { canReceiveBroadcastPush: true, canReceiveDirectAlarm: true };
+                const canDeliverRing = isCustomer || Boolean(user.ringForce) || (user.ringIsDirect ? dutyCheck.canReceiveDirectAlarm : dutyCheck.canReceiveBroadcastPush);
+                if (canDeliverRing) {
                     const ringSource = user.ringSource || "ΣΥΣΤΗΜΑ";
                     const ringLocation = user.ringLocation || "ΕΠΑΝΑΦΟΡΑ";
+                    const ringPayload = { source: ringSource, location: ringLocation };
+                    if (user.ringOrderId) ringPayload.orderId = user.ringOrderId;
                     console.log(`[🔔 SMART HEARTBEAT] Ο ${socket.username} χτυπάει ακόμα! Επαναποστολή 'ring-bell'.`);
-                    socket.emit('ring-bell', { source: ringSource, location: ringLocation });
+                    socket.emit('ring-bell', ringPayload);
                 }
             }
         });

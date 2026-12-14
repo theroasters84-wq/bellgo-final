@@ -95,6 +95,9 @@ messaging.onBackgroundMessage(function(payload) {
   const combinedText = (title + ' ' + body).toLowerCase();
   const isAlarm = type === 'alarm' ||
                   combinedText.includes('paragelia') ||
+                  combinedText.includes('παραγγελ') ||
+                  combinedText.includes('διανομ') ||
+                  combinedText.includes('καλούν') ||
                   combinedText.includes('alarm');
 
   if (isAlarm) {

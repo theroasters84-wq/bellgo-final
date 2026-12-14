@@ -119,7 +119,7 @@ if (window.location.search.includes('debug=true') || localStorage.getItem('bellg
     console.log("🐞 Debugger Attached!");
 }
 
-import { getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
+import { getToken, deleteToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
 import { vapidKey } from './config.js';
 
 /* -----------------------------------------------------------
@@ -889,7 +889,7 @@ export const PushNotifications = {
     },
 
     getDeviceMeta: () => {
-        const isNative = PushNotifications.isNativeCapacitor() || Boolean(window.Capacitor);
+        const isNative = PushNotifications.isNativeDevice();
         const isAndroid = /android/i.test(navigator.userAgent);
         const isMobile = PushNotifications.isMobilePhone();
         let platform = 'web-desktop';
@@ -910,6 +910,17 @@ export const PushNotifications = {
 
     isNativeCapacitor: () => {
         return Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications);
+    },
+
+    isAndroidWebView: () => {
+        const ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+        if (!/Android/i.test(ua)) return false;
+        return /;\s*wv\)|\bwv\b/i.test(ua) ||
+            Boolean(typeof window !== 'undefined' && (window.Android || window.AndroidInterface || window.BellGoNative || window.BellGoAndroid));
+    },
+
+    isNativeDevice: () => {
+        return PushNotifications.isNativeCapacitor() || Boolean(typeof window !== 'undefined' && window.Capacitor) || PushNotifications.isAndroidWebView();
     },
 
     isIPadDevice: () => {
@@ -974,6 +985,26 @@ export const PushNotifications = {
                     resolve(val);
                 };
                 const timer = setTimeout(() => done(fallbackReg), timeoutMs);
+
+                if (fallbackReg && !isLegacyReg(fallbackReg)) {
+                    if (fallbackReg.active) {
+                        done(fallbackReg);
+                        return;
+                    }
+                    const worker = fallbackReg.installing || fallbackReg.waiting;
+                    if (worker) {
+                        const onStateChange = () => {
+                            if (worker.state === 'activated' || fallbackReg.active) {
+                                worker.removeEventListener('statechange', onStateChange);
+                                done(fallbackReg);
+                            } else if (worker.state === 'redundant') {
+                                worker.removeEventListener('statechange', onStateChange);
+                            }
+                        };
+                        worker.addEventListener('statechange', onStateChange);
+                    }
+                }
+
                 Promise.resolve(navigator.serviceWorker.ready)
                     .then((readyReg) => done((readyReg && !isLegacyReg(readyReg)) ? readyReg : fallbackReg))
                     .catch(() => done(fallbackReg));
@@ -1002,11 +1033,14 @@ export const PushNotifications = {
             }
         } catch (e) {}
 
-        // 3. Fallback isolated registration on current pathname (never root '/')
+        // 3. Fallback isolated registration on current app scope (never root '/')
         try {
             const currentPath = window.location.pathname || '';
             if (currentPath && currentPath !== '/') {
-                const fallbackReg = await navigator.serviceWorker.register('/sw.js', { scope: currentPath });
+                let targetScope = currentPath;
+                if (currentPath.startsWith('/staff/')) targetScope = '/staff/';
+                else if (currentPath.startsWith('/manage/')) targetScope = '/manage/';
+                const fallbackReg = await navigator.serviceWorker.register('/sw.js', { scope: targetScope });
                 if (fallbackReg) {
                     if (fallbackReg.active) return fallbackReg;
                     return await waitForReadyWithTimeout(fallbackReg);
@@ -1023,14 +1057,45 @@ export const PushNotifications = {
         return (window.__bellgoPendingToken && window.__bellgoPendingToken.token) || null;
     },
 
+    isAlarmPayload: (payload) => {
+        const data = (payload && payload.data) ? payload.data : {};
+        const notif = (payload && payload.notification) ? payload.notification : {};
+        const type = data.type || 'info';
+        if (type === 'alarm') return true;
+        const title = data.title || notif.title || '';
+        const body = data.body || notif.body || '';
+        const combined = `${title} ${body}`.toLowerCase();
+        return combined.includes('paragelia') ||
+            combined.includes('παραγγελ') ||
+            combined.includes('διανομ') ||
+            combined.includes('καλούν') ||
+            combined.includes('κλήση') ||
+            combined.includes('alarm');
+    },
+
+    sendHttpAlarmAck: (data, fallbackStore, fallbackUser) => {
+        const targetStore = (data && data.targetStore) || fallbackStore;
+        const targetUser = (data && data.targetUser) || fallbackUser;
+        if (!targetStore || !targetUser) return Promise.resolve(false);
+        const rawDeviceKey = (data && data.deviceKey && data.deviceKey !== 'null' && data.deviceKey !== 'undefined')
+            ? String(data.deviceKey).trim()
+            : '';
+        const devParam = rawDeviceKey ? `&deviceKey=${encodeURIComponent(rawDeviceKey)}` : '';
+        return fetch(`/api/ack-alarm?store=${encodeURIComponent(targetStore)}&username=${encodeURIComponent(targetUser)}${devParam}`)
+            .then(() => true)
+            .catch(() => false);
+    },
+
     syncToken: (payload) => {
         if (!payload || !payload.token) return;
         const meta = PushNotifications.getDeviceMeta();
+        const resolvedIsNative = meta.isNative ? true : (payload.isNative !== undefined ? Boolean(payload.isNative) : false);
         const enrichedPayload = {
             ...payload,
             deviceId: payload.deviceId || meta.deviceId,
-            isAndroid: payload.isAndroid !== undefined ? payload.isAndroid : meta.isAndroid,
-            platform: payload.platform || meta.platform
+            isNative: resolvedIsNative,
+            isAndroid: payload.isAndroid !== undefined ? Boolean(payload.isAndroid || resolvedIsNative) : meta.isAndroid,
+            platform: (resolvedIsNative && (!payload.platform || payload.platform === 'unknown')) ? meta.platform : (payload.platform || meta.platform)
         };
         try {
             localStorage.setItem('fcm_token', enrichedPayload.token);
@@ -1047,11 +1112,17 @@ export const PushNotifications = {
         const targetSocket = socket || window.socket;
         if (window.__bellgoPendingToken && targetSocket && targetSocket.connected) {
             const meta = PushNotifications.getDeviceMeta();
+            const resolvedIsNative = meta.isNative
+                ? true
+                : (window.__bellgoPendingToken.isNative !== undefined ? Boolean(window.__bellgoPendingToken.isNative) : false);
             const pendingPayload = {
                 ...window.__bellgoPendingToken,
                 deviceId: window.__bellgoPendingToken.deviceId || meta.deviceId,
-                isAndroid: window.__bellgoPendingToken.isAndroid !== undefined ? window.__bellgoPendingToken.isAndroid : meta.isAndroid,
-                platform: window.__bellgoPendingToken.platform || meta.platform
+                isNative: resolvedIsNative,
+                isAndroid: window.__bellgoPendingToken.isAndroid !== undefined ? Boolean(window.__bellgoPendingToken.isAndroid || resolvedIsNative) : meta.isAndroid,
+                platform: (resolvedIsNative && (!window.__bellgoPendingToken.platform || window.__bellgoPendingToken.platform === 'unknown'))
+                    ? meta.platform
+                    : (window.__bellgoPendingToken.platform || meta.platform)
             };
             window.__bellgoPendingToken = null;
             targetSocket.emit('update-token', pendingPayload);
@@ -1063,15 +1134,25 @@ export const PushNotifications = {
             // Πρόληψη κρασαρίσματος σε Insecure Contexts (π.χ. τοπική IP μέσω HTTP)
             if (!messaging || !('Notification' in window) || !('serviceWorker' in navigator)) {
                 console.warn("Οι ειδοποιήσεις δεν υποστηρίζονται σε αυτό το περιβάλλον (απαιτείται HTTPS).");
-                return;
+                return null;
+            }
+            if (options && options.invalidToken) {
+                try {
+                    if (localStorage.getItem('fcm_token') === options.invalidToken) {
+                        localStorage.removeItem('fcm_token');
+                    }
+                } catch (e) {}
             }
             if (Notification.permission === 'default') {
+                if (options && options.skipPermissionPrompt) {
+                    return null;
+                }
                 const result = await Notification.requestPermission();
                 if (result !== 'granted') {
                     if (!options || !options.silent) {
                         alert(I18n.t('notifications_blocked_msg') || '⚠️ Ο Browser μπλόκαρε τις ειδοποιήσεις.\n\nΠατήστε το εικονίδιο 🔒 ή 🔔 στη γραμμή διευθύνσεων (πάνω αριστερά) και επιλέξτε "Allow/Επιτρέπεται".');
                     }
-                    return;
+                    return null;
                 }
                 if (PushNotifications.isDesktopOrIPad()) {
                     try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
@@ -1080,24 +1161,101 @@ export const PushNotifications = {
 
             if (Notification.permission === "granted") {
                 await PushNotifications.cleanupLegacyFirebaseSw();
-                const registration = await PushNotifications.resolveServiceWorkerRegistration(options);
+                let registration = await PushNotifications.resolveServiceWorkerRegistration(options);
                 if (!registration) {
                     console.warn("Web Push skipped: no active /sw.js Service Worker registration.");
-                    return;
+                    return null;
                 }
-                const token = await getToken(messaging, {
-                    vapidKey: vapidKey,
-                    serviceWorkerRegistration: registration
-                });
+
+                if (options && options.forceDelete && typeof deleteToken === 'function') {
+                    try {
+                        await deleteToken(messaging);
+                    } catch (delErr) {
+                        console.warn("FCM deleteToken warning:", delErr && delErr.message ? delErr.message : delErr);
+                    }
+                }
+
+                const fetchTokenOnce = async (reg) => {
+                    return await getToken(messaging, {
+                        vapidKey: vapidKey,
+                        serviceWorkerRegistration: reg
+                    });
+                };
+
+                let token = null;
+                try {
+                    token = await fetchTokenOnce(registration);
+                } catch (firstErr) {
+                    console.warn("FCM getToken first attempt failed, retrying:", firstErr && firstErr.message ? firstErr.message : firstErr);
+                    await new Promise((r) => setTimeout(r, 1000));
+                    registration = await PushNotifications.resolveServiceWorkerRegistration(options) || registration;
+                    token = await fetchTokenOnce(registration);
+                }
+
+                // Αν η FCM SDK επέστρεψε ξανά το ίδιο invalidToken, κάνουμε 1 ασφαλές rotate μέσω deleteToken + getToken
+                if (token && options && options.invalidToken && token === options.invalidToken && !options.forceDelete && typeof deleteToken === 'function') {
+                    try {
+                        await deleteToken(messaging);
+                        token = await fetchTokenOnce(registration);
+                    } catch (rotateErr) {
+                        console.warn("FCM token rotation warning:", rotateErr && rotateErr.message ? rotateErr.message : rotateErr);
+                    }
+                }
+
                 if (token) {
                     try { localStorage.setItem('fcm_token', token); } catch (e) {}
                     if (PushNotifications.isDesktopOrIPad()) {
                         try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
                     }
                     if (onTokenReceived) onTokenReceived(token);
+                    return token;
                 }
             }
         } catch (error) { console.error("Notification Error:", error); }
+        return null;
+    },
+
+    refreshToken: async (messaging, onTokenReceived, options = {}) => {
+        if (window.__bellgoTokenRefreshInFlight) {
+            return window.__bellgoTokenRefreshInFlight;
+        }
+        const task = (async () => {
+            try {
+                if (PushNotifications.isNativeCapacitor()) {
+                    await PushNotifications.registerNativePush(messaging, onTokenReceived, options);
+                    return localStorage.getItem('fcm_token') || null;
+                }
+                if (PushNotifications.isAndroidWebView()) {
+                    const existing = (() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })();
+                    if (existing && (!options.invalidToken || existing !== options.invalidToken)) {
+                        if (onTokenReceived) onTokenReceived(existing);
+                        return existing;
+                    }
+                    return null;
+                }
+                if (!messaging || !('Notification' in window) || !('serviceWorker' in navigator)) {
+                    return null;
+                }
+                if (Notification.permission === 'granted') {
+                    return await PushNotifications.registerWebPush(messaging, onTokenReceived, {
+                        ...options,
+                        silent: true,
+                        skipPermissionPrompt: true
+                    });
+                }
+                if (Notification.permission === 'default') {
+                    if (options && options.allowPrompt) {
+                        return await PushNotifications.registerWebPush(messaging, onTokenReceived, options);
+                    }
+                    PushNotifications.checkPermission(messaging, onTokenReceived, false, options);
+                }
+                return null;
+            } finally {
+                window.__bellgoTokenRefreshInFlight = null;
+            }
+        })();
+        window.__bellgoTokenRefreshInFlight = task;
+        return task;
     },
 
     registerNativePush: async (messaging, onTokenReceived, options = {}) => {
@@ -1335,10 +1493,25 @@ export const ShiftDuty = {
 
     applyServerState: (data) => {
         const nextStatus = (data && data.status === 'off_duty') ? 'off_duty' : 'on_duty';
+        if (window.__bellgoPendingDutyStatus && window.__bellgoPendingDutyStatus !== nextStatus) {
+            ShiftDuty.flushPendingStatus(window.socket);
+            ShiftDuty.syncUI();
+            return;
+        }
+        window.__bellgoPendingDutyStatus = null;
         try {
             localStorage.setItem(PushNotifications.DUTY_STATUS_KEY, nextStatus);
         } catch (e) {}
         ShiftDuty.syncUI();
+    },
+
+    flushPendingStatus: (socket) => {
+        const targetSocket = socket || window.socket;
+        if (window.__bellgoPendingDutyStatus && targetSocket && targetSocket.connected) {
+            const pendingStatus = window.__bellgoPendingDutyStatus;
+            window.__bellgoPendingDutyStatus = null;
+            targetSocket.emit('set-duty-status', { status: pendingStatus });
+        }
     },
 
     setStatus: (status) => {
@@ -1347,7 +1520,10 @@ export const ShiftDuty = {
             localStorage.setItem(PushNotifications.DUTY_STATUS_KEY, nextStatus);
         } catch (e) {}
         if (window.socket && window.socket.connected) {
+            window.__bellgoPendingDutyStatus = null;
             window.socket.emit('set-duty-status', { status: nextStatus });
+        } else {
+            window.__bellgoPendingDutyStatus = nextStatus;
         }
         ShiftDuty.syncUI();
     },
@@ -1467,9 +1643,16 @@ window.ForceReconnect = {
 
     trigger: function() {
         if (window.socket) {
+            if (this._reconnectTimer) {
+                clearTimeout(this._reconnectTimer);
+                this._reconnectTimer = null;
+            }
             console.log("🔄 Κλείσιμο και επανεκκίνηση Socket.io...");
             window.socket.disconnect();
-            setTimeout(() => window.socket.connect(), 500);
+            this._reconnectTimer = setTimeout(() => {
+                this._reconnectTimer = null;
+                if (window.socket) window.socket.connect();
+            }, 500);
         }
     }
 };
