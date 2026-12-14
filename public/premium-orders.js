@@ -643,7 +643,7 @@ export const OrdersUI = {
                     if (App.hasFeature('pack_pos') && isSoftPos) {
                         actions = `<button class="btn-win-action" style="background:#0095f6; color:white; margin-bottom:10px; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.payWithSoftPos('${order.id}')">📱 TAP TO PAY</button>` + actions;
                     }
-                    if (App.hasFeature('pack_pos')) actions = `<button class="btn-win-action" style="background:#833ab4; color:white; margin-bottom:10px; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.openQrPayment('${order.id}')">💳 QR CARD (ΠΕΛΑΤΗΣ)</button>` + actions;
+                    if (App.hasFeature('pack_pos')) actions = `<button class="btn-win-action stripe-payment-ui" style="background:#833ab4; color:white; margin-bottom:10px; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.openQrPayment('${order.id}')">💳 QR CARD (ΠΕΛΑΤΗΣ)</button>` + actions;
                     
                     let cardBtn = '';
                     if (hasPhysicalPos) cardBtn = `<button class="btn-win-action" style="background:#3897f0; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; flex:1; cursor:pointer; box-shadow:0 4px 10px rgba(56,151,240,0.3);" onclick="App.completeOrder(${order.id}, 'card')">💳 POS</button>`;

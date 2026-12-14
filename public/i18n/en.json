@@ -85,13 +85,6 @@
     "how_to_save": "How do you want to save?",
     "today_only": "📅 TODAY ONLY",
     "permanently": "♾️ PERMANENTLY",
-    "daily_expenses": "💸 DAILY EXPENSES",
-    "fixed_expenses": "FIXED EXPENSES (Automatic Calculation)",
-    "name_ex_rent": "Name (e.g. Rent)",
-    "quick_add_presets": "QUICK ADD (Presets)",
-    "name_ex_bread": "Name (e.g. Bread)",
-    "price_optional": "€ (Optional)",
-    "expenses_placeholder": "Write expenses (e.g. Bread . 2,50)...",
     "dashboard": "📊 DASHBOARD",
     "loading": "Loading...",
     "card_payment": "💳 CARD PAYMENT",
@@ -113,5 +106,12 @@
     "total": "TOTAL",
     "status_ready": "Ready",
     "status_cooking": "Preparing",
-    "note_prefix": "Note"
+    "note_prefix": "Note",
+    "off_duty": "Off Duty",
+    "on_duty": "On Duty",
+    "end_shift": "OFF DUTY (MUTE)",
+    "resume_shift": "Resume Shift",
+    "shift_hygiene": "🌙 SHIFT HYGIENE (Auto End Shift)",
+    "off_duty_banner": "Off Duty (Notifications Paused)",
+    "call_off_duty_confirm": "{username} is currently Off Duty (Muted).\nDo you still want to send an alarm?"
 }

@@ -8,7 +8,7 @@ import { AdminUI } from './admin-ui.js';
 import { OrdersUI } from './premium-orders.js?v=11';
 import { PaySystem } from './pay.js';
 import { Menu } from './menu-presets.js';
-import { I18n, PushNotifications } from './shared-utils.js';
+import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js';
 import { initKitchenSockets } from './kitchen-sockets.js'; // ✅ Import Sockets Logic
 import { DNDBot } from './dnd-bot.js'; // ✅ Import DNDBot
 
@@ -107,8 +107,6 @@ window.App = {
     autoPrint: false, // ✅ Auto Print State
     autoClosePrint: false, // ✅ Auto Close Window State
     knownOrderIds: new Set(), // ✅ Track printed orders
-    expensePresets: [], // ✅ Local storage for presets
-    fixedExpenses: [], // ✅ NEW: Fixed Expenses
 
     softPosSettings: {}, // ✅ NEW: SoftPOS Settings
     posSettings: {}, // ✅ NEW: Physical POS Settings
@@ -147,9 +145,7 @@ window.App = {
         App.connectSocket();
         App.startHeartbeat();
         PushNotifications.checkPermission(messaging, (token) => {
-            if(window.socket && window.socket.connected) {
-                window.socket.emit('update-token', { token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
-            }
+            PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
         }, false);
         
         App.setupVisibilityListener();
@@ -233,6 +229,7 @@ window.App = {
             startScreen.style.display = 'flex';
             startScreen.onclick = () => {
                 if (window.AudioEngine) window.AudioEngine.init();
+                ShiftDuty.setStatus('on_duty');
                 startScreen.style.display = 'none';
             };
         } else {
@@ -245,7 +242,7 @@ window.App = {
     setupVisibilityListener: () => {
         document.addEventListener('visibilitychange', () => {
             if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', document.hidden ? 'background' : 'online');
+                window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
             }
         });
     },
@@ -280,7 +277,7 @@ window.App = {
                 logoutBtn.onclick = () => { 
                     const msg = (window.App && window.App.t) ? window.App.t('logout_confirm') : "Είστε σίγουροι ότι θέλετε να αποσυνδεθείτε;";
                     if(confirm(msg)) { 
-                        if(window.socket) window.socket.emit('manual-logout');
+                        if(window.socket) window.socket.emit('manual-logout', { deviceId: PushNotifications.getDeviceId(), token: localStorage.getItem('fcm_token') || null });
                         setTimeout(() => {
                             localStorage.removeItem('bellgo_session'); 
                             window.location.replace("login.html"); 

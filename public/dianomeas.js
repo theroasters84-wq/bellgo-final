@@ -1,8 +1,8 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
-import { firebaseConfig, vapidKey } from './config.js';
+import { firebaseConfig, vapidKey, SHOW_STRIPE_PAYMENTS_UI } from './config.js';
 import { Sundromes } from './sundromes.js';
-import { PushNotifications, I18n } from './shared-utils.js';
+import { PushNotifications, ShiftDuty, I18n } from './shared-utils.js';
 import { initDriverSockets } from './driver-sockets.js'; // ✅ Import Sockets Logic
 
 // --- AUTH CHECK ---
@@ -59,7 +59,7 @@ window.App = {
         // ✅ Ανίχνευση Background / Foreground State
         document.addEventListener('visibilitychange', () => {
             if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', document.hidden ? 'background' : 'online');
+                window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
             }
         });
 
@@ -76,9 +76,7 @@ window.App = {
         App.setupDriverSettings();
 
         PushNotifications.requestPermission(messaging, (token) => {
-            if(window.socket && window.socket.connected) {
-                window.socket.emit('update-token', { token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
-            }
+            PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role || 'driver', isNative: !!window.Capacitor });
         });
         
         // ✅ NEW: Start Shift Screen (Audio Unlock)
@@ -115,6 +113,7 @@ window.App = {
         }
         const sc = document.getElementById('startScreen');
         if(sc) sc.style.display = 'none';
+        ShiftDuty.setStatus('on_duty');
     },
 
     // ✅ NEW: Feature Check Logic
@@ -250,7 +249,7 @@ window.App = {
         initDriverSockets(window.App, userData);
     },
 
-    startHeartbeat: () => setInterval(() => { if (window.socket && window.socket.connected) window.socket.emit('heartbeat', { status: document.hidden ? 'background' : 'online' }); }, 3000),
+    startHeartbeat: () => setInterval(() => { if (window.socket && window.socket.connected) window.socket.emit('heartbeat', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() }); }, 3000),
 
     renderOrders: () => {
         const container = document.getElementById('ordersList');
@@ -330,7 +329,7 @@ window.App = {
                 ${assignedDriver ? `
                     <div style="display:flex; gap:10px;">
                         <button onclick="App.openMap('${address}', '${zip}')" style="flex:1; padding:15px; background:#2196F3; color:white; border:none; border-radius:10px; font-weight:bold; font-size:16px; cursor:pointer;">${App.t('map') || '🗺️ ΧΑΡΤΗΣ'}</button>
-                        <button onclick="App.openQrPayment('${order.id}')" style="flex:1; padding:15px; background:#635BFF; color:white; border:none; border-radius:10px; font-weight:bold; font-size:16px; cursor:pointer;">${App.t('qr') || '💳 QR'}</button>
+                        <button class="stripe-payment-ui" onclick="App.openQrPayment('${order.id}')" style="flex:1; padding:15px; background:#635BFF; color:white; border:none; border-radius:10px; font-weight:bold; font-size:16px; cursor:pointer;">${App.t('qr') || '💳 QR'}</button>
                     </div>
                 ` : ''}
 
@@ -384,9 +383,13 @@ window.App = {
         
         let promptTxt = "";
         if (hasSoftPos && hasPhysicalPos) {
-            promptTxt = App.t('pay_method_prompt') || "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)\n3. 💳 ΚΑΡΤΑ (Απλό Τερματικό)\n\n*(Για Stripe QR πατήστε Άκυρο)*";
+            promptTxt = App.t('pay_method_prompt') || (SHOW_STRIPE_PAYMENTS_UI
+                ? "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)\n3. 💳 ΚΑΡΤΑ (Απλό Τερματικό)\n\n*(Για Stripe QR πατήστε Άκυρο)*"
+                : "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)\n3. 💳 ΚΑΡΤΑ (Απλό Τερματικό)");
         } else if (hasSoftPos) {
-            promptTxt = App.t('pay_method_prompt') || "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)\n\n*(Για Stripe QR πατήστε Άκυρο)*";
+            promptTxt = App.t('pay_method_prompt') || (SHOW_STRIPE_PAYMENTS_UI
+                ? "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)\n\n*(Για Stripe QR πατήστε Άκυρο)*"
+                : "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 📱 ΚΑΡΤΑ (SoftPOS)");
         } else {
             promptTxt = App.t('pay_method_prompt') || "Τρόπος Πληρωμής:\n1. 💵 ΜΕΤΡΗΤΑ\n2. 💳 ΚΑΡΤΑ (Απλό)";
         }
@@ -407,7 +410,7 @@ window.App = {
     },
     
     logout: () => { 
-        if(window.socket) window.socket.emit('manual-logout');
+        if(window.socket) window.socket.emit('manual-logout', { deviceId: PushNotifications.getDeviceId(), token: localStorage.getItem('fcm_token') || null });
         setTimeout(() => {
             localStorage.removeItem('bellgo_session'); 
             window.location.replace("login.html"); 

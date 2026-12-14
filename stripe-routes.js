@@ -216,6 +216,9 @@ module.exports = function(context) {
                 || 'Πελάτης';
             const fromLabel = pendingCustomerName.includes('(Πελάτης)') ? pendingCustomerName : `${pendingCustomerName} (Πελάτης)`;
             const existingOrderId = pending && pending.existingOrderId ? pending.existingOrderId : null;
+            const pendingCustomerToken = (pending && typeof pending.customerToken === 'string' && pending.customerToken.trim())
+                ? pending.customerToken.trim().slice(0, 512)
+                : null;
 
             let recordedOrderId = null;
             let recordedOrderText = '';
@@ -230,6 +233,7 @@ module.exports = function(context) {
                     targetOrder.status = 'pending';
                     targetOrder.stripeSessionId = sessionId;
                     if (paymentIntentId) targetOrder.stripePaymentIntentId = paymentIntentId;
+                    if (pendingCustomerToken && !targetOrder.customerToken) targetOrder.customerToken = pendingCustomerToken;
                     targetOrder.structured = Logic.buildOrderStructuredData(targetOrder, {
                         payment: {
                             paid: true,
@@ -273,6 +277,7 @@ module.exports = function(context) {
                     paidViaWebhook: true,
                     needsClientDetails
                 };
+                if (pendingCustomerToken) newOrder.customerToken = pendingCustomerToken;
                 newOrder.structured = Logic.buildOrderStructuredData(newOrder, {
                     orderType: pending && pending.orderMode ? pending.orderMode : undefined,
                     table: pending && pending.table ? pending.table : undefined,
@@ -679,7 +684,7 @@ module.exports = function(context) {
 
     router.post('/create-order-payment', async (req, res) => {
         if (!stripe) return res.status(500).json({ error: "Το Stripe δεν έχει ρυθμιστεί στον server." });
-        const { amount, storeName, items, isNative, orderText, customerName, existingOrderId, orderMode, table, covers, orderId } = req.body || {};
+        const { amount, storeName, items, isNative, orderText, customerName, existingOrderId, orderMode, table, covers, orderId, customerToken } = req.body || {};
         if (!storeName || typeof storeName !== 'string' || !storeName.trim()) {
             return res.status(400).json({ error: "Λείπει το όνομα καταστήματος." });
         }
@@ -725,6 +730,7 @@ module.exports = function(context) {
         const safeCovers = covers !== undefined && covers !== null && !isNaN(parseInt(covers, 10)) ? parseInt(covers, 10) : null;
         const safeExistingOrderId = existingOrderId ? String(existingOrderId).trim().slice(0, 64) : null;
         const safeOrderId = (orderId && (typeof orderId === 'number' || typeof orderId === 'string')) ? orderId : null;
+        const safeCustomerToken = (typeof customerToken === 'string' && customerToken.trim()) ? customerToken.trim().slice(0, 512) : null;
         const dataQuery = (itemsStr && itemsStr.length <= 1500) ? `&data=${encodeURIComponent(itemsStr)}` : '';
 
         try {
@@ -761,6 +767,7 @@ module.exports = function(context) {
                 covers: safeCovers,
                 existingOrderId: safeExistingOrderId,
                 orderId: safeOrderId,
+                customerToken: safeCustomerToken,
                 amount: finalAmount,
                 createdAt: Date.now()
             };
@@ -966,17 +973,18 @@ module.exports = function(context) {
         }
 
         const normalizedStoreName = String(store).toLowerCase().trim();
+        const cleanSessionId = typeof session_id === 'string' ? session_id.trim() : '';
         let verifiedSession = null;
 
         if (stripe) {
-            if (!session_id) {
+            if (!cleanSessionId) {
                 console.warn(`⚠️ [QR Payment] Rejected unverified /qr-payment-success without session_id (store=${normalizedStoreName}, orderId=${orderId})`);
                 return renderErrorPage(400, "Αδυναμία επαλήθευσης", "Λείπει το αναγνωριστικό συνεδρίας πληρωμής (session_id).");
             }
             try {
-                const session = await stripe.checkout.sessions.retrieve(session_id);
+                const session = await stripe.checkout.sessions.retrieve(cleanSessionId);
                 if (!session || session.payment_status !== 'paid') {
-                    console.warn(`⚠️ [QR Payment] Session ${session_id} not paid (status=${session ? session.payment_status : 'unknown'}) for store=${normalizedStoreName}, orderId=${orderId}`);
+                    console.warn(`⚠️ [QR Payment] Session ${cleanSessionId} not paid (status=${session ? session.payment_status : 'unknown'}) for store=${normalizedStoreName}, orderId=${orderId}`);
                     return renderErrorPage(402, "Η πληρωμή δεν ολοκληρώθηκε", "Η κατάσταση της πληρωμής δεν έχει επιβεβαιωθεί από το Stripe.");
                 }
                 if (session.metadata) {
@@ -991,50 +999,70 @@ module.exports = function(context) {
                 }
                 verifiedSession = session;
             } catch (err) {
-                console.error(`❌ [QR Payment] Stripe session retrieve failed (${session_id}):`, err.message);
+                console.error(`❌ [QR Payment] Stripe session retrieve failed (${cleanSessionId}):`, err.message);
                 return renderErrorPage(400, "Σφάλμα επαλήθευσης", "Δεν ήταν δυνατή η επαλήθευση της πληρωμής με το Stripe.");
             }
         } else {
             console.warn('⚠️ [QR Payment] Stripe is not configured; cannot verify session_id.');
         }
 
-        const data = await Logic.getStoreData(normalizedStoreName, db, storesData);
-        const order = (data && Array.isArray(data.orders)) ? data.orders.find(o => o.id == orderId) : null;
-        if (order) {
-             if (!order.text || !order.text.includes('💳 PAID')) {
-                 order.text = (order.text || '') + '\n💳 PAID (QR) ✅';
-                 if (session_id) order.stripeSessionId = String(session_id);
-                 if (verifiedSession && verifiedSession.payment_intent) order.stripePaymentIntentId = String(verifiedSession.payment_intent);
-                 order.structured = Logic.buildOrderStructuredData(order, {
-                     payment: {
-                         paid: true,
-                         method: 'qr',
-                         source: 'stripe_qr',
-                         stripeSessionId: session_id ? String(session_id) : null,
-                         stripePaymentIntentId: (verifiedSession && verifiedSession.payment_intent) ? String(verifiedSession.payment_intent) : null,
-                         paidAt: Date.now()
-                     }
-                 });
-                 Logic.updateStoreClients(normalizedStoreName, io, storesData, activeUsers, db);
-                 // ✅ FIX: Σωστή σειρά παραμέτρων στο notifyAdmin
-                 Logic.notifyAdmin(normalizedStoreName, "ΠΛΗΡΩΜΗ QR 💳", `Η παραγγελία εξοφλήθηκε!`, null, "", orderId, storesData, activeUsers, io, YOUR_DOMAIN, admin);
-             }
+        if (cleanSessionId && processingStripeSessions.has(cleanSessionId)) {
+            console.log(`ℹ️ [QR Payment] Session ${cleanSessionId} is already being processed by webhook. Skipping duplicate mutations.`);
+        } else {
+            if (cleanSessionId) processingStripeSessions.add(cleanSessionId);
+            try {
+                const data = await Logic.getStoreData(normalizedStoreName, db, storesData);
+                const alreadyRecorded = Boolean(
+                    cleanSessionId &&
+                    data &&
+                    data.verifiedStripeSessions &&
+                    data.verifiedStripeSessions[cleanSessionId] &&
+                    data.verifiedStripeSessions[cleanSessionId].orderSubmitted
+                );
+
+                if (!alreadyRecorded) {
+                    const order = (data && Array.isArray(data.orders)) ? data.orders.find(o => o.id == orderId) : null;
+                    if (order) {
+                         if (!order.text || !order.text.includes('💳 PAID')) {
+                             order.text = (order.text || '') + '\n💳 PAID (QR) ✅';
+                             if (cleanSessionId) order.stripeSessionId = cleanSessionId;
+                             if (verifiedSession && verifiedSession.payment_intent) order.stripePaymentIntentId = String(verifiedSession.payment_intent);
+                             order.structured = Logic.buildOrderStructuredData(order, {
+                                 payment: {
+                                     paid: true,
+                                     method: 'qr',
+                                     source: 'stripe_qr',
+                                     stripeSessionId: cleanSessionId || null,
+                                     stripePaymentIntentId: (verifiedSession && verifiedSession.payment_intent) ? String(verifiedSession.payment_intent) : null,
+                                     paidAt: Date.now()
+                                 }
+                             });
+                             Logic.updateStoreClients(normalizedStoreName, io, storesData, activeUsers, db);
+                             // ✅ FIX: Σωστή σειρά παραμέτρων στο notifyAdmin
+                             Logic.notifyAdmin(normalizedStoreName, "ΠΛΗΡΩΜΗ QR 💳", `Η παραγγελία εξοφλήθηκε!`, null, "", orderId, storesData, activeUsers, io, YOUR_DOMAIN, admin);
+                         }
+                    }
+                    if (data && cleanSessionId) {
+                        if (!data.verifiedStripeSessions) data.verifiedStripeSessions = {};
+                        data.verifiedStripeSessions[cleanSessionId] = {
+                            ...(data.verifiedStripeSessions[cleanSessionId] || {}),
+                            verified: true,
+                            verifiedAt: Date.now(),
+                            amountTotal: (verifiedSession && verifiedSession.amount_total) || 0,
+                            paymentIntentId: (verifiedSession && verifiedSession.payment_intent) || null,
+                            orderSubmitted: true,
+                            submittedBy: 'qr_redirect',
+                            orderId: String(orderId),
+                            paymentType: 'qr_payment'
+                        };
+                        await Logic.saveStoreToFirebase(normalizedStoreName, db, storesData);
+                    }
+                    io.to(normalizedStoreName).emit('payment-confirmed', { orderId: orderId });
+                }
+            } finally {
+                if (cleanSessionId) processingStripeSessions.delete(cleanSessionId);
+            }
         }
-        if (data && session_id) {
-            if (!data.verifiedStripeSessions) data.verifiedStripeSessions = {};
-            data.verifiedStripeSessions[String(session_id)] = {
-                ...(data.verifiedStripeSessions[String(session_id)] || {}),
-                verified: true,
-                verifiedAt: Date.now(),
-                amountTotal: (verifiedSession && verifiedSession.amount_total) || 0,
-                paymentIntentId: (verifiedSession && verifiedSession.payment_intent) || null,
-                orderSubmitted: true,
-                orderId: String(orderId),
-                paymentType: 'qr_payment'
-            };
-            Logic.saveStoreToFirebase(normalizedStoreName, db, storesData);
-        }
-        io.to(normalizedStoreName).emit('payment-confirmed', { orderId: orderId });
 
         res.send(`
             <html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><style>body{background:#f4f6f8;color:#1f2937;font-family:sans-serif;text-align:center;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:20px;}</style></head><body>

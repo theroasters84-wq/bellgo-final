@@ -19,6 +19,8 @@ module.exports = function(socket, context, getMyStore) {
         const orderId = (typeof data === 'object' && data !== null && data.id) ? data.id : Date.now(); 
         const stripeSessionId = (typeof data === 'object' && data !== null && typeof data.stripeSessionId === 'string') ? data.stripeSessionId.trim() : '';
         const stripePaymentIntentId = (typeof data === 'object' && data !== null && typeof data.stripePaymentIntentId === 'string') ? data.stripePaymentIntentId.trim() : null;
+        const incomingCustomerToken = (typeof data === 'object' && data !== null && typeof data.customerToken === 'string') ? data.customerToken.trim().slice(0, 512) : '';
+        const resolvedCustomerToken = incomingCustomerToken || (callerRole === 'customer' ? (activeUsers[`${socket.store}_${socket.username}`]?.fcmToken || '') : '');
         let acquiredSessionLock = false;
 
         try {
@@ -40,6 +42,9 @@ module.exports = function(socket, context, getMyStore) {
                 if (persistedSession && persistedSession.submittedBy === 'webhook') {
                     // Αν παλαιότερος client δεν είχε στείλει orderText στο /create-order-payment, εμπλουτίζουμε την ήδη καταχωρημένη παραγγελία χωρίς διπλοεγγραφή
                     const targetOrder = existingBySession || store.orders.find(o => o.id == persistedSession.orderId);
+                    if (targetOrder && resolvedCustomerToken && !targetOrder.customerToken) {
+                        targetOrder.customerToken = resolvedCustomerToken;
+                    }
                     if (targetOrder && targetOrder.needsClientDetails) {
                         targetOrder.text = orderText;
                         targetOrder.from = socket.username || targetOrder.from;
@@ -139,6 +144,7 @@ module.exports = function(socket, context, getMyStore) {
             }
             existingOrder.text = orderText; 
             existingOrder.status = 'pending'; 
+            if (resolvedCustomerToken) existingOrder.customerToken = resolvedCustomerToken;
             existingOrder.structured = Logic.buildOrderStructuredData(existingOrder);
             Logic.notifyAdmin(socket.store, "ΤΡΟΠΟΠΟΙΗΣΗ 📝", `Αλλαγή στην παραγγελία: ${socket.username}`, null, "", orderId, storesData, activeUsers, io, YOUR_DOMAIN, admin);
         } else {
@@ -181,6 +187,7 @@ module.exports = function(socket, context, getMyStore) {
             if (startTime) newOrder.startTime = startTime;
             if (stripeSessionId) newOrder.stripeSessionId = stripeSessionId;
             if (stripePaymentIntentId) newOrder.stripePaymentIntentId = stripePaymentIntentId;
+            if (resolvedCustomerToken) newOrder.customerToken = resolvedCustomerToken;
             newOrder.structured = Logic.buildOrderStructuredData(newOrder, stripeSessionId ? {
                 payment: {
                     paid: true,
@@ -226,7 +233,7 @@ module.exports = function(socket, context, getMyStore) {
     socket.on('add-items', (data) => {
         const store = getMyStore();
         if (!store || !data) return;
-        const { id, items, stripeSessionId } = data;
+        const { id, items, stripeSessionId, customerToken } = data;
         if (stripeSessionId && store.verifiedStripeSessions && store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].orderSubmitted) {
             return;
         }
@@ -236,6 +243,12 @@ module.exports = function(socket, context, getMyStore) {
             const markedLines = lines.map(l => `++ ${l}`).join('\n');
             existingOrder.text += `\n${markedLines}`;
             existingOrder.status = 'pending';
+            if (Logic.normalizeRole(socket.role, 'customer') === 'customer') {
+                const addCustomerToken = (typeof customerToken === 'string' && customerToken.trim())
+                    ? customerToken.trim().slice(0, 512)
+                    : (activeUsers[`${socket.store}_${socket.username}`]?.fcmToken || '');
+                if (addCustomerToken) existingOrder.customerToken = addCustomerToken;
+            }
             existingOrder.structured = Logic.buildOrderStructuredData(existingOrder);
 
             reduceStock(store, items, 'ADD-ITEMS');
@@ -279,19 +292,49 @@ module.exports = function(socket, context, getMyStore) {
 
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
 
-            // ✅ FIX: Broadcast κατευθείαν σε όλο το κατάστημα
-            io.to(socket.store).emit('ring-bell', { source: `🛎️ ΤΡΑΠΕΖΙ ${table}`, location: msg, roleTarget: 'admin' });
-
-            if (store.staffTokens) {
-                Object.entries(store.staffTokens).forEach(([username, tData]) => {
-                    const tRole = Logic.normalizeRole(tData && tData.role, 'waiter');
-                    if (tRole === 'admin' || tRole === 'waiter') {
-                        const key = `${socket.store}_${username}`;
-                        if (activeUsers[key] && activeUsers[key].status === 'online') return;
-                        Logic.sendPushNotification({ fcmToken: tData.token, role: tRole, isNative: tData.isNative }, `🛎️ ΚΛΗΣΗ: ΤΡΑΠΕΖΙ ${table}`, msg, { type: "alarm" }, YOUR_DOMAIN, admin);
-                    }
+            // ✅ Phase 4: Εκπομπή socket ring-bell στους on-duty Admins (όλες οι συνδεδεμένες συσκευές τους)
+            const now = Date.now();
+            const activeAdmins = Object.values(activeUsers).filter(u => u && u.store === socket.store && Logic.normalizeRole(u.role, '') === 'admin');
+            if (activeAdmins.length > 0) {
+                activeAdmins.forEach(u => {
+                    const duty = Logic.evaluateUserDutyState(store, u.username, u, now);
+                    if (!duty.canReceiveBroadcastPush) return;
+                    Logic.emitToUserSockets(io, u, 'ring-bell', { source: `🛎️ ΤΡΑΠΕΖΙ ${table}`, location: msg, roleTarget: 'admin' });
                 });
+            } else {
+                io.to(`${socket.store}__admin`).emit('ring-bell', { source: `🛎️ ΤΡΑΠΕΖΙ ${table}`, location: msg, roleTarget: 'admin' });
             }
+
+            const staffUsers = Logic.getStoreStaffUsernames(store);
+            staffUsers.forEach((tRole, username) => {
+                if (tRole === 'admin') {
+                    const targets = Logic.getPushTargetsForUser(store, socket.store, username, activeUsers, {
+                        respectDeviceOnline: true,
+                        respectDuty: true,
+                        io,
+                        now
+                    });
+                    targets.forEach((pushTarget) => {
+                        Logic.sendPushNotification(
+                            {
+                                fcmToken: pushTarget.fcmToken,
+                                role: pushTarget.role || tRole,
+                                isNative: pushTarget.isNative,
+                                store: socket.store,
+                                username,
+                                deviceKey: pushTarget.deviceKey
+                            },
+                            `🛎️ ΚΛΗΣΗ: ΤΡΑΠΕΖΙ ${table}`,
+                            msg,
+                            { type: "alarm" },
+                            YOUR_DOMAIN,
+                            admin,
+                            undefined,
+                            { storeName: socket.store, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                        );
+                    });
+                }
+            });
             if (callback) callback({ success: true });
         } catch (e) {
             console.error("❌ Admin Only Call Error:", e);
@@ -485,8 +528,8 @@ module.exports = function(socket, context, getMyStore) {
         if (staffName && socket.username !== staffName) {
             const key = `${socket.store}_${staffName}`;
             const staffUser = activeUsers[key];
-            if (staffUser && staffUser.socketId) {
-                io.to(staffUser.socketId).emit('ring-bell', { source: "ΤΑΜΕΙΟ 💸", location: "ΝΕΑ ΑΝΑΘΕΣΗ" });
+            if (staffUser) {
+                Logic.emitToUserSockets(io, staffUser, 'ring-bell', { source: "ΤΑΜΕΙΟ 💸", location: "ΝΕΑ ΑΝΑΘΕΣΗ" });
             }
         }
         const o = store.orders.find(x => x.id == orderId);
@@ -529,8 +572,28 @@ module.exports = function(socket, context, getMyStore) {
                 let notifTitle = o.text.includes('[PICKUP') ? "ΕΤΟΙΜΟ ΓΙΑ ΠΑΡΑΛΑΒΗ! 🛍️" : "ΕΤΟΙΜΟ! 🛵";
                 let notifBody = o.text.includes('[PICKUP') ? "Μπορείτε να περάσετε από το κατάστημα." : "Η παραγγελία έρχεται!";
                 
-                if (tUser) {
-                    Logic.sendPushNotification(tUser, notifTitle, notifBody, { type: "alarm" }, YOUR_DOMAIN, admin, 3600);
+                if (tUser && tUser.fcmToken) {
+                    Logic.sendPushNotification(
+                        tUser,
+                        notifTitle,
+                        notifBody,
+                        { type: "alarm" },
+                        YOUR_DOMAIN,
+                        admin,
+                        3600,
+                        { storeName: socket.store, username: tUser.username, storesData, activeUsers, db }
+                    );
+                } else if (o.customerToken) {
+                    Logic.sendPushNotification(
+                        { fcmToken: o.customerToken, role: 'customer', store: socket.store, username: o.from },
+                        notifTitle,
+                        notifBody,
+                        { type: "alarm" },
+                        YOUR_DOMAIN,
+                        admin,
+                        3600,
+                        { storeName: socket.store, username: o.from, storesData, activeUsers, db }
+                    );
                 }
                 
             }
@@ -544,33 +607,127 @@ module.exports = function(socket, context, getMyStore) {
         const order = store.orders.find(o => o.id == orderId);
         if(order) {
             if (targetDriver === 'ALL') {
+                const now = Date.now();
                 Object.values(activeUsers).filter(u => u.store === socket.store && Logic.normalizeRole(u.role, '') === 'driver').forEach(u => {
+                    const duty = Logic.evaluateUserDutyState(store, u.username, u, now);
+                    if (!duty.canReceiveBroadcastPush) return;
                     u.isRinging = true;
-                    if (u.socketId) {
-                        io.to(u.socketId).emit('ring-bell', { source: "ΑΝΑΘΕΣΗ 🛵", location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ" });
+                    u.ringStartTime = now;
+                    u.alarmReceived = false;
+                    u.alarmFailed = false;
+                    u.ringSource = "ΑΝΑΘΕΣΗ 🛵";
+                    u.ringLocation = "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ";
+                    Logic.emitToUserSockets(io, u, 'ring-bell', { source: "ΑΝΑΘΕΣΗ 🛵", location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ" });
+                });
+                const staffUsers = Logic.getStoreStaffUsernames(store);
+                staffUsers.forEach((dRole, username) => {
+                    if (dRole === 'driver') {
+                        const targets = Logic.getPushTargetsForUser(store, socket.store, username, activeUsers, {
+                            respectDeviceOnline: true,
+                            respectDuty: true,
+                            io,
+                            now
+                        });
+                        if (targets.length === 0) return;
+                        const key = `${socket.store}_${username}`;
+                        if (activeUsers[key]) {
+                            activeUsers[key].lastPushTime = now;
+                            if (!activeUsers[key].deviceLastPushTime) activeUsers[key].deviceLastPushTime = {};
+                        }
+                        targets.forEach((pushTarget) => {
+                            if (pushTarget.session) pushTarget.session.lastPushTime = now;
+                            if (activeUsers[key] && pushTarget.deviceKey) activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                            Logic.sendPushNotification(
+                                {
+                                    fcmToken: pushTarget.fcmToken,
+                                    role: 'driver',
+                                    isNative: pushTarget.isNative,
+                                    store: socket.store,
+                                    username,
+                                    deviceKey: pushTarget.deviceKey
+                                },
+                                "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
+                                "Έτοιμη παραγγελία για διανομή!",
+                                { type: "alarm" },
+                                YOUR_DOMAIN,
+                                admin,
+                                undefined,
+                                { storeName: socket.store, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                            );
+                        });
                     }
                 });
-                if (store.staffTokens) {
-                    Object.entries(store.staffTokens).forEach(([username, tokenData]) => {
-                        if (Logic.normalizeRole(tokenData && tokenData.role, '') === 'driver') {
-                            Logic.sendPushNotification({ fcmToken: tokenData.token, role: 'driver', isNative: tokenData.isNative }, "ΝΕΑ ΔΙΑΝΟΜΗ 🛵", "Έτοιμη παραγγελία για διανομή!", { type: "alarm" }, YOUR_DOMAIN, admin);
-                        }
-                    });
-                }
+                Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
             } else {
+                const now = Date.now();
                 if (!order.text.includes(`[DRIVER: ${targetDriver}]`)) {
                     order.text += `\n[DRIVER: ${targetDriver}]`;
                     order.structured = Logic.buildOrderStructuredData(order);
                 }
                 const key = `${socket.store}_${targetDriver}`;
-                const t = activeUsers[key];
-                if (t && t.socketId) {
-                    io.to(t.socketId).emit('ring-bell', { source: "ΑΝΑΘΕΣΗ 🛵", location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ" });
+                let t = activeUsers[key];
+                if (!t) {
+                    const devRecord = store.staffDevices && store.staffDevices[targetDriver];
+                    const tokenData = store.staffTokens && store.staffTokens[targetDriver];
+                    if (devRecord || tokenData) {
+                        activeUsers[key] = {
+                            store: socket.store,
+                            username: targetDriver,
+                            role: Logic.normalizeRole((devRecord && devRecord.role) || (tokenData && tokenData.role), 'driver'),
+                            socketId: null,
+                            fcmToken: (tokenData && tokenData.token) || null,
+                            status: 'offline',
+                            lastSeen: now,
+                            isRinging: false,
+                            isNative: Boolean(tokenData && tokenData.isNative),
+                            sessions: {},
+                            deviceLastPushTime: {}
+                        };
+                        t = activeUsers[key];
+                    }
                 }
-                if (store.staffTokens && store.staffTokens[targetDriver]) {
-                    const tokenData = store.staffTokens[targetDriver];
-                    Logic.sendPushNotification({ fcmToken: tokenData.token, role: 'driver', isNative: tokenData.isNative }, "ΝΕΑ ΔΙΑΝΟΜΗ 🛵", "Σου ανατέθηκε μια παραγγελία!", { type: "alarm" }, YOUR_DOMAIN, admin);
+                if (t) {
+                    t.isRinging = true;
+                    t.ringStartTime = now;
+                    t.alarmReceived = false;
+                    t.alarmFailed = false;
+                    t.ringSource = "ΑΝΑΘΕΣΗ 🛵";
+                    t.ringLocation = "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ";
+                    Logic.emitToUserSockets(io, t, 'ring-bell', { source: "ΑΝΑΘΕΣΗ 🛵", location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ" });
                 }
+                const targets = Logic.getPushTargetsForUser(store, socket.store, targetDriver, activeUsers, {
+                    respectDeviceOnline: false,
+                    respectDuty: false,
+                    isDirectCall: true,
+                    force: true,
+                    io,
+                    now
+                });
+                if (targets.length > 0 && t) {
+                    t.lastPushTime = now;
+                    if (!t.deviceLastPushTime) t.deviceLastPushTime = {};
+                }
+                targets.forEach((pushTarget) => {
+                    if (pushTarget.session) pushTarget.session.lastPushTime = now;
+                    if (t && pushTarget.deviceKey) t.deviceLastPushTime[pushTarget.deviceKey] = now;
+                    Logic.sendPushNotification(
+                        {
+                            fcmToken: pushTarget.fcmToken,
+                            role: Logic.normalizeRole(pushTarget.role, 'driver'),
+                            isNative: pushTarget.isNative,
+                            store: socket.store,
+                            username: targetDriver,
+                            deviceKey: pushTarget.deviceKey
+                        },
+                        "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
+                        "Σου ανατέθηκε μια παραγγελία!",
+                        { type: "alarm" },
+                        YOUR_DOMAIN,
+                        admin,
+                        undefined,
+                        { storeName: socket.store, username: targetDriver, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                    );
+                });
                 Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
             } 
         } 

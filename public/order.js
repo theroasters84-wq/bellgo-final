@@ -2,10 +2,11 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebas
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, sendSignInLinkToEmail, isSignInWithEmailLink, signInWithEmailLink } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
 import { firebaseConfig, vapidKey } from './config.js';
-import { ReserveTable } from './reserve-table.js?v=5';
+import { ReserveTable } from './reserve-table.js?v=6';
 import { I18n, PushNotifications } from './shared-utils.js';
 import { initSockets } from './socket-client.js';
 
+let customerSwRegPromise = null;
 if ('serviceWorker' in navigator) {
     // ✅ FIX: Καθαρισμός παλιού Root Service Worker (που μπλόκαρε το Dine-In)
     navigator.serviceWorker.getRegistrations().then(regs => {
@@ -17,19 +18,26 @@ if ('serviceWorker' in navigator) {
         });
     });
 
-    // ✅ FIX: Register SW ΜΟΝΟ αν είμαστε σε Shop ή Admin (όχι στο Dine-In)
+    // ✅ FIX: Register SW με απομονωμένο scope για Shop, Dine-In και Admin
     const path = window.location.pathname;
     let swScope = null;
 
     if (path.includes('/shop/')) swScope = '/shop/';
+    else if (path.includes('/dinein/')) swScope = '/dinein/';
     else if (path.includes('/manage/') || path.includes('premium')) swScope = '/manage/';
 
     if (swScope) {
-        navigator.serviceWorker.register('/sw.js', { scope: swScope })
-            .then(reg => console.log("✅ SW Registered with scope:", reg.scope))
-            .catch(e => console.log("❌ SW Error:", e));
+        customerSwRegPromise = navigator.serviceWorker.register('/sw.js', { scope: swScope })
+            .then(reg => {
+                console.log("✅ SW Registered with scope:", reg.scope);
+                return reg;
+            })
+            .catch(e => {
+                console.log("❌ SW Error:", e);
+                return null;
+            });
     } else {
-        console.log("ℹ️ Dine-In Mode: Pure Web (No SW)");
+        console.log("ℹ️ Pure Web Mode (No matching SW scope)");
     }
 }
 
@@ -556,15 +564,6 @@ window.App = {
     
     // ✅ NEW: Διαχείριση Αρχικής Επιλογής
     chooseAction: (action) => {
-        // ✅ NEW: Play Silent Audio for KeepAlive (Pickup) - Keeps browser awake for alerts
-        if (action === 'pickup') {
-            const audio = new Audio('/tone19hz.wav');
-            audio.loop = true;
-            audio.volume = 0.01;
-            audio.play().catch(e => console.log("KeepAlive Audio Error:", e));
-            window.bellgoKeepAlive = audio;
-        }
-
         sessionStorage.setItem('bellgo_choice_made', action);
         document.getElementById('choiceModal').style.display = 'none';
         
@@ -704,17 +703,14 @@ window.App = {
         App.connectSocket();
         // ✅ REQUEST NOTIFICATIONS FOR CUSTOMER
         PushNotifications.checkPermission(messaging, (token) => {
-            if(window.socket && window.socket.connected) {
-                const mySocketUsername = (customerDetails && customerDetails.name ? customerDetails.name : "Πελάτης") + " (Πελάτης)";
-                window.socket.emit('join-store', { 
-                    storeName: TARGET_STORE, 
-                    username: mySocketUsername, 
-                    role: 'customer', 
-                    token: token,
-                    isNative: false 
-                });
-            }
-        }, true);
+            const mySocketUsername = App.getSafeName() + " (" + (t('customer_default') || "Πελάτης") + ")";
+            PushNotifications.syncToken({
+                token: token,
+                username: mySocketUsername,
+                role: 'customer',
+                isNative: false
+            });
+        }, true, { serviceWorkerRegistration: customerSwRegPromise });
     },
 
     checkActiveOrderStorage: () => {
@@ -1482,7 +1478,8 @@ window.App = {
                     table: isDineIn ? window.tableNumber : null,
                     covers: (isDineIn && customerDetails) ? customerDetails.covers : null,
                     existingOrderId: App.existingOrderId || null,
-                    orderId: preparedOrderId
+                    orderId: preparedOrderId,
+                    customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
                 })
             });
             const data = await res.json();
@@ -1503,7 +1500,11 @@ window.App = {
 
         // ✅ LOGIC: Αν είναι συμπλήρωση, στέλνουμε add-items
         if (App.existingOrderId) {
-            const addPayload = { id: App.existingOrderId, items: items };
+            const addPayload = {
+                id: App.existingOrderId,
+                items: items,
+                customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
+            };
             if (paymentMeta && paymentMeta.stripeSessionId) {
                 addPayload.stripeSessionId = paymentMeta.stripeSessionId;
             }
@@ -1520,7 +1521,11 @@ window.App = {
         const newOrder = { id: Date.now(), status: 'pending', timestamp: Date.now(), text: fullText };
         activeOrders.push(newOrder);
         localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
-        const orderPayload = { text: fullText, id: newOrder.id };
+        const orderPayload = {
+            text: fullText,
+            id: newOrder.id,
+            customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
+        };
         if (paymentMeta && paymentMeta.stripeSessionId) {
             orderPayload.stripeSessionId = paymentMeta.stripeSessionId;
         }

@@ -1,4 +1,5 @@
 import { Sundromes } from './sundromes.js';
+import { PushNotifications, ShiftDuty } from './shared-utils.js';
 
 export function initDriverSockets(App, userData) {
     if (!window.socket) {
@@ -15,14 +16,19 @@ export function initDriverSockets(App, userData) {
 
     socket.on('connect', () => {
         document.getElementById('connDot').style.background = '#00E676';
+        const devMeta = PushNotifications.getDeviceMeta();
         socket.emit('join-store', { 
             storeName: userData.store, 
             username: userData.name, 
-            role: 'driver', 
-            token: localStorage.getItem('fcm_token'),
+            role: userData.role || 'driver', 
+            token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'),
+            deviceId: devMeta.deviceId,
+            platform: devMeta.platform,
             isNative: !!window.Capacitor,
+            isAndroid: devMeta.isAndroid,
             status: document.hidden ? 'background' : 'online'
         });
+        PushNotifications.flushPendingToken(socket);
 
         // ✅ NEW: Handle SoftPOS Completion after reload
         if (App.pendingSoftPosCompletion) {
@@ -41,10 +47,16 @@ export function initDriverSockets(App, userData) {
     });
 
     if (socket.connected) {
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: 'driver', token: localStorage.getItem('fcm_token'), isNative: !!window.Capacitor, status: document.hidden ? 'background' : 'online' });
+        const devMeta = PushNotifications.getDeviceMeta();
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role || 'driver', token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+        PushNotifications.flushPendingToken(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
     socket.on('disconnect', () => { document.getElementById('connDot').style.background = 'red'; });
+
+    socket.on('duty-status-update', (data) => {
+        ShiftDuty.applyServerState(data);
+    });
 
     socket.on('orders-update', (orders) => {
         App.activeOrders = orders;
@@ -125,10 +137,18 @@ export function initDriverSockets(App, userData) {
     socket.on('ring-bell', (data) => {
         socket.emit('alarm-received'); // ✅ Emit received
 
-        // ✅ FIX: Ensure alert.mp3 plays (Fallback if AudioEngine missing)
+        // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
         if(window.AudioEngine) {
-            window.AudioEngine.isRinging = false; // ✅ Force reset to ensure play
-            window.AudioEngine.triggerAlarm(data ? data.source : null);
+            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                ? window.AudioEngine.isActivelyRinging()
+                : Boolean(window.AudioEngine.isRinging && (
+                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                    window.AudioEngine.synthInterval
+                ));
+            if (!isActivelyRinging) {
+                window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
+                window.AudioEngine.triggerAlarm(data ? data.source : null);
+            }
         } else {
             // ✅ FIX: Try file, fallback to Synth if missing
             const audio = new Audio('/alert.mp3');

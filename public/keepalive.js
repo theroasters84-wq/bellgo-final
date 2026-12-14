@@ -174,16 +174,30 @@ const KeepAlive = {
                     return;
                 }
 
+                // ✅ Phase 4 (Shift Hygiene): Αν ο χρήστης είναι Εκτός Βάρδιας, ΔΕΝ βαράει προειδοποίηση background
+                if (localStorage.getItem('bellgo_duty_status') === 'off_duty') {
+                    console.log("🌙 [KeepAlive] User is off_duty — skipping background warning.");
+                    return;
+                }
+
                 // Έλεγχος αν ο χρήστης έχει ήδη ανοιχτό το Fake Lock
                 const fakeLock = document.getElementById('fakeLockOverlay');
                 if (fakeLock && fakeLock.style.display === 'flex') {
                     return; // Είναι ήδη στο Fake Lock, άρα έκανε το σωστό! Δεν τον ενοχλούμε.
                 }
 
-                // ✅ Ήχος προειδοποίησης (Σαν κλήση)
+                // ✅ Ήχος προειδοποίησης (Σαν κλήση) — χωρίς βίαιο reset αν ήδη χτυπάει ενεργά
                 if (window.AudioEngine && window.AudioEngine.triggerAlarm) {
-                    window.AudioEngine.isRinging = false; // ✅ FORCE reset to ensure it plays (ξεκολλάει τυχόν παλιά κλήση)
-                    window.AudioEngine.triggerAlarm();
+                    const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                        ? window.AudioEngine.isActivelyRinging()
+                        : Boolean(window.AudioEngine.isRinging && (
+                            (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                            window.AudioEngine.synthInterval
+                        ));
+                    if (!isActivelyRinging) {
+                        window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
+                        window.AudioEngine.triggerAlarm();
+                    }
                 } else {
                     new Audio('/alert.mp3').play().catch(e => console.log("Fallback audio error", e));
                 }

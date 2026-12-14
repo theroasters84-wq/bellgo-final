@@ -11,3 +11,12 @@ export const firebaseConfig = {
 export const stripeKey = (typeof window !== 'undefined' && typeof window.STRIPE_PUBLISHABLE_KEY === 'string') ? window.STRIPE_PUBLISHABLE_KEY : '';
 
 export const vapidKey = "BDUWH0UaYagUPXGB8BM59VFRBW8FMbgOy7YcbBHxT4aJ6rN0Jms-0dGWXIODGYWoSSHomos4gg1GOTZn6k70JcM";
+
+// ✅ Κεντρικός διακόπτης εμφάνισης UI πληρωμών πελατών Stripe (Connect / Online Card / Stripe QR)
+// Αλλάξτε σε `true` για άμεση επαναφορά όλων των Stripe UI στοιχείων σε όλες τις οθόνες.
+export const SHOW_STRIPE_PAYMENTS_UI = false;
+
+if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.classList.toggle('stripe-payments-ui-hidden', !SHOW_STRIPE_PAYMENTS_UI);
+    document.documentElement.classList.toggle('stripe-payments-ui-visible', !!SHOW_STRIPE_PAYMENTS_UI);
+}

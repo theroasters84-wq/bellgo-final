@@ -230,7 +230,6 @@ export const I18n = {
             message: "Message...",
             cash_method: "💵 CASH",
             card_method: "💳 CARD",
-            wages: "👷 WAGES (Daily)",
             customer_details_click: "📝 CUSTOMER DETAILS (CLICK)",
             ok_close: "OK (CLOSE)",
             change: "Change",
@@ -503,7 +502,6 @@ export const I18n = {
             message: "Μήνυμα...",
             cash_method: "💵 ΜΕΤΡΗΤΑ",
             card_method: "💳 ΚΑΡΤΑ",
-            wages: "👷 ΜΕΡΟΚΑΜΑΤΑ (Ημέρας)",
             customer_details_click: "📝 ΣΤΟΙΧΕΙΑ ΠΕΛΑΤΗ (ΚΛΙΚ)",
             ok_close: "OK (ΚΛΕΙΣΙΜΟ)",
             change: "Αλλαγή",
@@ -864,47 +862,390 @@ export const I18n = {
    2. PUSH NOTIFICATIONS HELPERS
 ----------------------------------------------------------- */
 export const PushNotifications = {
-    requestPermission: async (messaging, onTokenReceived) => {
+    DESKTOP_OPT_IN_KEY: 'bellgo_desktop_push_opt_in',
+    DEVICE_ID_KEY: 'bellgo_device_id',
+    DUTY_STATUS_KEY: 'bellgo_duty_status',
+
+    getDeviceId: () => {
+        try {
+            let existing = localStorage.getItem(PushNotifications.DEVICE_ID_KEY);
+            if (existing && typeof existing === 'string' && existing.trim().length >= 6) {
+                return existing.trim();
+            }
+            let generated = '';
+            if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+                generated = `dev_${crypto.randomUUID()}`;
+            } else {
+                generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+            }
+            localStorage.setItem(PushNotifications.DEVICE_ID_KEY, generated);
+            return generated;
+        } catch (e) {
+            if (!window.__bellgoFallbackDeviceId) {
+                window.__bellgoFallbackDeviceId = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+            }
+            return window.__bellgoFallbackDeviceId;
+        }
+    },
+
+    getDeviceMeta: () => {
+        const isNative = PushNotifications.isNativeCapacitor() || Boolean(window.Capacitor);
+        const isAndroid = /android/i.test(navigator.userAgent);
+        const isMobile = PushNotifications.isMobilePhone();
+        let platform = 'web-desktop';
+        if (isNative) {
+            platform = isAndroid ? 'native-android' : 'native-ios';
+        } else if (isMobile) {
+            platform = isAndroid ? 'web-android' : 'web-mobile';
+        } else if (PushNotifications.isIPadDevice()) {
+            platform = 'web-ipad';
+        }
+        return {
+            deviceId: PushNotifications.getDeviceId(),
+            isNative,
+            isAndroid,
+            platform
+        };
+    },
+
+    isNativeCapacitor: () => {
+        return Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications);
+    },
+
+    isIPadDevice: () => {
+        return /iPad/i.test(navigator.userAgent) ||
+            (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    },
+
+    isMobilePhone: () => {
+        return /Android|webOS|iPhone|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+    },
+
+    isDesktopOrIPad: () => {
+        return !PushNotifications.isNativeCapacitor() && !PushNotifications.isMobilePhone();
+    },
+
+    cleanupLegacyFirebaseSw: async () => {
+        if (!('serviceWorker' in navigator) || typeof navigator.serviceWorker.getRegistrations !== 'function') {
+            return;
+        }
+        try {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            const tasks = regs.map((reg) => {
+                const scriptUrl = (reg.active && reg.active.scriptURL) ||
+                    (reg.waiting && reg.waiting.scriptURL) ||
+                    (reg.installing && reg.installing.scriptURL) || '';
+                const scope = reg.scope || '';
+                const isLegacy = scriptUrl.includes('firebase-messaging-sw.js') ||
+                    scope.includes('firebase-cloud-messaging-push-scope');
+                if (isLegacy) {
+                    return reg.unregister().catch(() => false);
+                }
+                return null;
+            }).filter(Boolean);
+            if (tasks.length > 0) {
+                await Promise.allSettled(tasks);
+            }
+        } catch (e) {
+            // Non-blocking cleanup
+        }
+    },
+
+    resolveServiceWorkerRegistration: async (options = {}) => {
+        if (!('serviceWorker' in navigator)) return null;
+
+        const isLegacyReg = (reg) => {
+            if (!reg) return false;
+            const scriptUrl = (reg.active && reg.active.scriptURL) ||
+                (reg.waiting && reg.waiting.scriptURL) ||
+                (reg.installing && reg.installing.scriptURL) || '';
+            const scope = reg.scope || '';
+            return scriptUrl.includes('firebase-messaging-sw.js') ||
+                scope.includes('firebase-cloud-messaging-push-scope');
+        };
+
+        const waitForReadyWithTimeout = (fallbackReg = null, timeoutMs = 8000) => {
+            return new Promise((resolve) => {
+                let settled = false;
+                const done = (val) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(val);
+                };
+                const timer = setTimeout(() => done(fallbackReg), timeoutMs);
+                Promise.resolve(navigator.serviceWorker.ready)
+                    .then((readyReg) => done((readyReg && !isLegacyReg(readyReg)) ? readyReg : fallbackReg))
+                    .catch(() => done(fallbackReg));
+            });
+        };
+
+        // 1. Explicit registration (object or Promise) passed by caller
+        if (options && options.serviceWorkerRegistration) {
+            try {
+                const providedReg = await options.serviceWorkerRegistration;
+                if (providedReg && !isLegacyReg(providedReg)) {
+                    if (providedReg.active) return providedReg;
+                    return await waitForReadyWithTimeout(providedReg);
+                }
+            } catch (e) {
+                console.warn("Provided serviceWorkerRegistration failed:", e);
+            }
+        }
+
+        // 2. Existing /sw.js registration for current path
+        try {
+            const existingReg = await navigator.serviceWorker.getRegistration(window.location.href);
+            if (existingReg && !isLegacyReg(existingReg)) {
+                if (existingReg.active) return existingReg;
+                return await waitForReadyWithTimeout(existingReg);
+            }
+        } catch (e) {}
+
+        // 3. Fallback isolated registration on current pathname (never root '/')
+        try {
+            const currentPath = window.location.pathname || '';
+            if (currentPath && currentPath !== '/') {
+                const fallbackReg = await navigator.serviceWorker.register('/sw.js', { scope: currentPath });
+                if (fallbackReg) {
+                    if (fallbackReg.active) return fallbackReg;
+                    return await waitForReadyWithTimeout(fallbackReg);
+                }
+            }
+        } catch (e) {
+            console.warn("Fallback SW registration failed:", e);
+        }
+
+        return null;
+    },
+
+    getPendingTokenValue: () => {
+        return (window.__bellgoPendingToken && window.__bellgoPendingToken.token) || null;
+    },
+
+    syncToken: (payload) => {
+        if (!payload || !payload.token) return;
+        const meta = PushNotifications.getDeviceMeta();
+        const enrichedPayload = {
+            ...payload,
+            deviceId: payload.deviceId || meta.deviceId,
+            isAndroid: payload.isAndroid !== undefined ? payload.isAndroid : meta.isAndroid,
+            platform: payload.platform || meta.platform
+        };
+        try {
+            localStorage.setItem('fcm_token', enrichedPayload.token);
+        } catch (e) {}
+        if (window.socket && window.socket.connected) {
+            window.socket.emit('update-token', enrichedPayload);
+            window.__bellgoPendingToken = null;
+        } else {
+            window.__bellgoPendingToken = { ...enrichedPayload };
+        }
+    },
+
+    flushPendingToken: (socket) => {
+        const targetSocket = socket || window.socket;
+        if (window.__bellgoPendingToken && targetSocket && targetSocket.connected) {
+            const meta = PushNotifications.getDeviceMeta();
+            const pendingPayload = {
+                ...window.__bellgoPendingToken,
+                deviceId: window.__bellgoPendingToken.deviceId || meta.deviceId,
+                isAndroid: window.__bellgoPendingToken.isAndroid !== undefined ? window.__bellgoPendingToken.isAndroid : meta.isAndroid,
+                platform: window.__bellgoPendingToken.platform || meta.platform
+            };
+            window.__bellgoPendingToken = null;
+            targetSocket.emit('update-token', pendingPayload);
+        }
+    },
+
+    registerWebPush: async (messaging, onTokenReceived, options = {}) => {
         try {
             // Πρόληψη κρασαρίσματος σε Insecure Contexts (π.χ. τοπική IP μέσω HTTP)
-            if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+            if (!messaging || !('Notification' in window) || !('serviceWorker' in navigator)) {
                 console.warn("Οι ειδοποιήσεις δεν υποστηρίζονται σε αυτό το περιβάλλον (απαιτείται HTTPS).");
                 return;
             }
             if (Notification.permission === 'default') {
                 const result = await Notification.requestPermission();
                 if (result !== 'granted') {
-                    alert(I18n.t('notifications_blocked_msg') || '⚠️ Ο Browser μπλόκαρε τις ειδοποιήσεις.\n\nΠατήστε το εικονίδιο 🔒 ή 🔔 στη γραμμή διευθύνσεων (πάνω αριστερά) και επιλέξτε "Allow/Επιτρέπεται".');
+                    if (!options || !options.silent) {
+                        alert(I18n.t('notifications_blocked_msg') || '⚠️ Ο Browser μπλόκαρε τις ειδοποιήσεις.\n\nΠατήστε το εικονίδιο 🔒 ή 🔔 στη γραμμή διευθύνσεων (πάνω αριστερά) και επιλέξτε "Allow/Επιτρέπεται".');
+                    }
                     return;
                 }
+                if (PushNotifications.isDesktopOrIPad()) {
+                    try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
+                }
             }
-            
+
             if (Notification.permission === "granted") {
-                const registration = await navigator.serviceWorker.ready;
-                const token = await getToken(messaging, { 
-                    vapidKey: vapidKey, 
-                    serviceWorkerRegistration: registration 
-                }); 
+                await PushNotifications.cleanupLegacyFirebaseSw();
+                const registration = await PushNotifications.resolveServiceWorkerRegistration(options);
+                if (!registration) {
+                    console.warn("Web Push skipped: no active /sw.js Service Worker registration.");
+                    return;
+                }
+                const token = await getToken(messaging, {
+                    vapidKey: vapidKey,
+                    serviceWorkerRegistration: registration
+                });
                 if (token) {
-                    localStorage.setItem('fcm_token', token);
+                    try { localStorage.setItem('fcm_token', token); } catch (e) {}
+                    if (PushNotifications.isDesktopOrIPad()) {
+                        try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
+                    }
                     if (onTokenReceived) onTokenReceived(token);
                 }
             }
         } catch (error) { console.error("Notification Error:", error); }
     },
 
-    checkPermission: (messaging, onTokenReceived, isCustomer = false) => {
+    registerNativePush: async (messaging, onTokenReceived, options = {}) => {
+        const capPush = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications;
+        if (!capPush) {
+            return PushNotifications.registerWebPush(messaging, onTokenReceived, options);
+        }
+
+        window.__bellgoPushTokenHandler = typeof onTokenReceived === 'function' ? onTokenReceived : null;
+        if (options && typeof options.onActionPerformed === 'function') {
+            window.__bellgoPushActionHandler = options.onActionPerformed;
+        }
+        window.__bellgoPushFallback = { messaging, onTokenReceived, options };
+
+        try {
+            try {
+                await capPush.createChannel({
+                    id: 'bellgo_alarm_channel',
+                    name: 'BellGo Urgent',
+                    importance: 5,
+                    visibility: 1,
+                    sound: 'alert_sound',
+                    vibration: true
+                });
+            } catch (channelErr) {
+                // Safe ignore on iOS Capacitor where createChannel is not applicable
+            }
+
+            if (!window.__bellgoCapPushListenersAttached) {
+                window.__bellgoCapPushListenersAttached = true;
+
+                capPush.addListener('registration', (tokenObj) => {
+                    const token = tokenObj && tokenObj.value;
+                    if (token) {
+                        try { localStorage.setItem('fcm_token', token); } catch (e) {}
+                        if (typeof window.__bellgoPushTokenHandler === 'function') {
+                            window.__bellgoPushTokenHandler(token);
+                        }
+                    }
+                });
+
+                capPush.addListener('registrationError', (err) => {
+                    console.error("Capacitor Push Registration Error:", err);
+                    const fb = window.__bellgoPushFallback;
+                    if (fb && fb.messaging && ('Notification' in window) && ('serviceWorker' in navigator)) {
+                        PushNotifications.registerWebPush(fb.messaging, fb.onTokenReceived, fb.options);
+                    }
+                });
+
+                capPush.addListener('pushNotificationActionPerformed', (notification) => {
+                    if (typeof window.__bellgoPushActionHandler === 'function') {
+                        window.__bellgoPushActionHandler(notification);
+                    }
+                });
+            }
+
+            const perm = await capPush.requestPermissions();
+            if (perm && perm.receive === 'granted') {
+                await capPush.register();
+                return;
+            }
+        } catch (capErr) {
+            console.error("Capacitor Push Error:", capErr);
+        }
+
+        if (messaging && ('Notification' in window) && ('serviceWorker' in navigator)) {
+            await PushNotifications.registerWebPush(messaging, onTokenReceived, options);
+        }
+    },
+
+    registerPush: async (messaging, onTokenReceived, options = {}) => {
+        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications) {
+            return PushNotifications.registerNativePush(messaging, onTokenReceived, options);
+        }
+        return PushNotifications.registerWebPush(messaging, onTokenReceived, options);
+    },
+
+    requestPermission: async (messaging, onTokenReceived, options = {}) => {
+        try {
+            await PushNotifications.registerPush(messaging, onTokenReceived, options);
+        } catch (error) { console.error("Notification Error:", error); }
+    },
+
+    checkPermission: (messaging, onTokenReceived, isCustomer = false, options = {}) => {
+        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.PushNotifications) {
+            PushNotifications.requestPermission(messaging, onTokenReceived, options);
+            return;
+        }
+
         if (!('Notification' in window) || !('serviceWorker' in navigator)) {
             console.warn("Δεν υποστηρίζονται Push Notifications (Insecure context).");
             return;
         }
-        
-        if (!isCustomer) {
-            const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-            if (!isMobile) return;
+
+        // Desktop & iPadOS Staff/Admin: διακριτικό opt-in pill χωρίς auto-prompt (χωρίς αλλαγή στα κινητά)
+        if (!isCustomer && PushNotifications.isDesktopOrIPad()) {
+            let optInState = null;
+            try { optInState = localStorage.getItem(PushNotifications.DESKTOP_OPT_IN_KEY); } catch (e) {}
+
+            if (Notification.permission === 'granted') {
+                if (optInState !== 'disabled') {
+                    PushNotifications.requestPermission(messaging, onTokenReceived, { ...options, silent: true });
+                }
+                return;
+            }
+
+            if (Notification.permission === 'default') {
+                if (optInState === 'dismissed') return;
+                if (document.getElementById('notifPermRequest') || document.getElementById('desktopNotifOptIn')) return;
+
+                const pill = document.createElement('div');
+                pill.id = 'desktopNotifOptIn';
+                pill.style.cssText = "position:fixed; bottom:16px; right:16px; display:flex; align-items:center; gap:8px; background:#111827; color:#ffffff; border:1px solid rgba(255,255,255,0.14); padding:8px 12px; border-radius:999px; z-index:9999; box-shadow:0 8px 24px rgba(0,0,0,0.22); font-size:13px; font-weight:600; font-family:inherit;";
+                pill.innerHTML = `
+                    <button id="btnDesktopEnableNotif" type="button" style="background:none; border:none; color:#ffffff; cursor:pointer; font-size:13px; font-weight:600; display:flex; align-items:center; gap:6px; padding:2px 4px;">🔔 ${I18n.t('enable_notifications_short') || 'Ειδοποιήσεις'}</button>
+                    <button id="btnDesktopDismissNotif" type="button" aria-label="Dismiss" style="background:rgba(255,255,255,0.14); border:none; color:#d1d5db; width:22px; height:22px; border-radius:50%; cursor:pointer; font-size:12px; line-height:22px; padding:0; display:flex; align-items:center; justify-content:center;">✕</button>
+                `;
+                document.body.appendChild(pill);
+
+                const enableBtn = document.getElementById('btnDesktopEnableNotif');
+                const dismissBtn = document.getElementById('btnDesktopDismissNotif');
+
+                if (enableBtn) {
+                    enableBtn.onclick = async () => {
+                        pill.remove();
+                        try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'enabled'); } catch (e) {}
+                        await PushNotifications.requestPermission(messaging, onTokenReceived, options);
+                        const staffSettingsBtn = document.getElementById('btnEnableStaffNotifications');
+                        if (staffSettingsBtn && Notification.permission !== 'default') {
+                            staffSettingsBtn.style.display = 'none';
+                        }
+                    };
+                }
+                if (dismissBtn) {
+                    dismissBtn.onclick = (e) => {
+                        e.stopPropagation();
+                        try { localStorage.setItem(PushNotifications.DESKTOP_OPT_IN_KEY, 'dismissed'); } catch (err) {}
+                        pill.remove();
+                    };
+                }
+            }
+            return;
         }
 
+        // Κινητά τηλέφωνα (Staff/Admin) & Πελάτες (Customer): 100% υφιστάμενη ροή
         if (Notification.permission === 'default') {
+            if (document.getElementById('notifPermRequest') || document.getElementById('desktopNotifOptIn')) return;
+
             const div = document.createElement('div');
             div.id = 'notifPermRequest';
             
@@ -929,13 +1270,97 @@ export const PushNotifications = {
             
             document.getElementById('btnAllowNotif').onclick = async () => {
                 document.getElementById('notifPermRequest').remove();
-                await PushNotifications.requestPermission(messaging, onTokenReceived);
+                await PushNotifications.requestPermission(messaging, onTokenReceived, options);
             };
         } else if (Notification.permission === 'granted') {
-            PushNotifications.requestPermission(messaging, onTokenReceived);
+            PushNotifications.requestPermission(messaging, onTokenReceived, { ...options, silent: true });
         }
     }
 };
+
+/* -----------------------------------------------------------
+   2b. SHIFT HYGIENE / OFF-DUTY STATE MANAGER (PHASE 4)
+----------------------------------------------------------- */
+export const ShiftDuty = {
+    getStatus: () => {
+        try {
+            return localStorage.getItem(PushNotifications.DUTY_STATUS_KEY) === 'off_duty' ? 'off_duty' : 'on_duty';
+        } catch (e) {
+            return 'on_duty';
+        }
+    },
+
+    isOffDuty: () => ShiftDuty.getStatus() === 'off_duty',
+
+    renderBanner: (isOffDuty) => {
+        if (typeof document === 'undefined' || !document.body) return;
+        let banner = document.getElementById('bellgoOffDutyBanner');
+        if (!isOffDuty) {
+            if (banner) banner.remove();
+            return;
+        }
+        if (!banner) {
+            banner = document.createElement('div');
+            banner.id = 'bellgoOffDutyBanner';
+            banner.style.cssText = 'position:fixed; bottom:14px; left:50%; transform:translateX(-50%); background:#1f2937; color:#ffffff; border:1px solid rgba(255,255,255,0.2); padding:8px 14px; border-radius:999px; z-index:9998; box-shadow:0 8px 24px rgba(0,0,0,0.28); display:flex; align-items:center; gap:10px; font-size:13px; font-weight:600; max-width:92vw;';
+            banner.innerHTML = `
+                <span id="bellgoOffDutyText">🌙 ${I18n.t('off_duty_banner') || 'Εκτός Βάρδιας (Ειδοποιήσεις σε παύση)'}</span>
+                <button id="btnResumeShiftBanner" type="button" style="background:#10B981; color:#ffffff; border:none; border-radius:999px; padding:5px 12px; font-size:12px; font-weight:bold; cursor:pointer; white-space:nowrap;">🔔 ${I18n.t('resume_shift') || 'Επιστροφή'}</button>
+            `;
+            document.body.appendChild(banner);
+            const btn = document.getElementById('btnResumeShiftBanner');
+            if (btn) btn.onclick = () => ShiftDuty.setStatus('on_duty');
+        }
+    },
+
+    syncUI: () => {
+        if (typeof document === 'undefined') return;
+        const off = ShiftDuty.isOffDuty();
+        document.querySelectorAll('input[type="checkbox"][data-duty-toggle], #switchOffDutyDynamic').forEach((el) => {
+            el.checked = off;
+        });
+        document.querySelectorAll('button[data-duty-button], #btnStaffOffDuty, #btnDriverOffDuty').forEach((btn) => {
+            if (off) {
+                btn.innerText = `🔔 ${I18n.t('resume_shift') || 'ΕΠΙΣΤΡΟΦΗ ΣΤΗ ΒΑΡΔΙΑ'}`;
+                btn.style.background = '#10B981';
+                btn.style.color = '#ffffff';
+            } else {
+                btn.innerText = `🌙 ${I18n.t('end_shift') || 'ΕΚΤΟΣ ΒΑΡΔΙΑΣ (ΣΙΓΑΣΗ)'}`;
+                btn.style.background = '#4b5563';
+                btn.style.color = '#ffffff';
+            }
+        });
+        ShiftDuty.renderBanner(off);
+    },
+
+    applyServerState: (data) => {
+        const nextStatus = (data && data.status === 'off_duty') ? 'off_duty' : 'on_duty';
+        try {
+            localStorage.setItem(PushNotifications.DUTY_STATUS_KEY, nextStatus);
+        } catch (e) {}
+        ShiftDuty.syncUI();
+    },
+
+    setStatus: (status) => {
+        const nextStatus = (status === 'off_duty') ? 'off_duty' : 'on_duty';
+        try {
+            localStorage.setItem(PushNotifications.DUTY_STATUS_KEY, nextStatus);
+        } catch (e) {}
+        if (window.socket && window.socket.connected) {
+            window.socket.emit('set-duty-status', { status: nextStatus });
+        }
+        ShiftDuty.syncUI();
+    },
+
+    toggle: () => {
+        ShiftDuty.setStatus(ShiftDuty.isOffDuty() ? 'on_duty' : 'off_duty');
+    }
+};
+
+if (typeof window !== 'undefined') {
+    window.PushNotifications = PushNotifications;
+    window.ShiftDuty = ShiftDuty;
+}
 
 /* -----------------------------------------------------------
    3. DEV TOOLS (BACKEND SWITCH)

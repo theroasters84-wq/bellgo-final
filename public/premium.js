@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
-import { firebaseConfig, vapidKey } from './config.js';
+import { firebaseConfig, vapidKey, SHOW_STRIPE_PAYMENTS_UI } from './config.js';
 import { StatsUI } from './premium-stats.js?v=4';
 import { PaySystem } from './pay.js?v=4'; // ✅ Force Update
 import { Sundromes } from './sundromes.js?v=4'; 
@@ -8,10 +8,10 @@ import { Apodiksh } from './apodiksh.js?v=4'; // ✅ Force Update
 import { PrintSystem } from './premium-print.js?v=4'; 
 import { Admin } from './admin.js?v=5'; 
 import { AdminUI } from './admin-ui.js?v=4'; 
-import { ReserveTable } from './reserve-table.js?v=4'; 
+import { ReserveTable } from './reserve-table.js?v=6'; 
 import { Menu, DEFAULT_CATEGORIES, PRESET_MENUS } from './menu-presets.js?v=4'; 
-import { OrdersUI } from './premium-orders.js?v=11'; 
-import { I18n, PushNotifications } from './shared-utils.js?v=5';
+import { OrdersUI } from './premium-orders.js?v=12'; 
+import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js?v=5';
 import { initPremiumSockets } from './premium-sockets.js?v=13'; // ✅ Persist Fake Orders
 
 const savedSession = localStorage.getItem('bellgo_session');
@@ -74,8 +74,6 @@ window.App = {
     autoClosePrint: false, // ✅ Auto Close Window State
     printerEnabled: true, // ✅ NEW: Master Printer Switch
     knownOrderIds: new Set(), // ✅ Track printed orders
-    expensePresets: [], // ✅ Local storage for presets
-    fixedExpenses: [], // ✅ NEW: Fixed Expenses
     
     rewardSettings: { enabled: false, gift: '', target: 5 }, // ✅ NEW: Reward Settings
     softPosSettings: {}, // ✅ NEW: SoftPOS Settings
@@ -114,7 +112,7 @@ window.App = {
         Sundromes.checkSubscriptionAndEnforce({ ...userData, features: App.features });
 
         // ✅ FIX: Hide sensitive elements immediately to prevent FOUC (Flash of Unauthorized Content)
-        ['desktopArea', 'btnMenuToggle', 'btnCashRegister', 'btnExpenses', 'btnNewOrderSidebar', 'btnModeTable', 'btnSettings', 'btnWallet', 'btnFakeLock'].forEach(id => { // ✅ Added more IDs
+        ['desktopArea', 'btnMenuToggle', 'btnCashRegister', 'btnNewOrderSidebar', 'btnModeTable', 'btnSettings', 'btnWallet', 'btnFakeLock'].forEach(id => { // ✅ Added more IDs
             const el = document.getElementById(id);
             if(el) el.style.display = 'none';
         });
@@ -198,6 +196,7 @@ window.App = {
             startScreen.style.display = 'flex';
             startScreen.onclick = () => {
                 if (window.AudioEngine) window.AudioEngine.init();
+                ShiftDuty.setStatus('on_duty');
                 startScreen.style.display = 'none';
             };
         } else {
@@ -209,15 +208,13 @@ window.App = {
         App.startHeartbeat();
         // App.requestNotifyPermission(); 
         PushNotifications.checkPermission(messaging, (token) => {
-            if(window.socket && window.socket.connected) {
-                window.socket.emit('update-token', { token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
-            }
+            PushNotifications.syncToken({ token: token, username: userData.name, role: userData.role, isNative: !!window.Capacitor });
         }, false);
 
         // ✅ NEW: Detect Background/Foreground State
         document.addEventListener('visibilitychange', () => {
             if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', document.hidden ? 'background' : 'online');
+                window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
             }
         });
         
@@ -450,7 +447,7 @@ window.App = {
                 // Category 5: Show All inside Admin
                 if(softPos) softPos.style.display = 'block';
                 if(physPos) physPos.style.display = 'block';
-                if(stripe) stripe.style.display = 'block';
+                if(stripe) stripe.style.display = SHOW_STRIPE_PAYMENTS_UI ? 'block' : 'none';
                 if(einvInner) einvInner.style.display = 'block';
                 if(btnEinvMain) btnEinvMain.style.display = 'none'; // Hide from main
             } else {
@@ -461,7 +458,7 @@ window.App = {
                 if(btnEinvMain) btnEinvMain.style.display = 'none';
                 
                 // Show Stripe only for MidTier (2,3,4) where it's needed
-                if(stripe) stripe.style.display = isMidTier ? 'block' : 'none';
+                if(stripe) stripe.style.display = (SHOW_STRIPE_PAYMENTS_UI && isMidTier) ? 'block' : 'none';
             }
         } else {
             // Fallback (e.g. no Admin Settings needed)

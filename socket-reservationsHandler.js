@@ -48,7 +48,7 @@ module.exports = function(socket, context, getMyStore) {
         
         const newRes = {
             id: Date.now(), name, phone, date, time, pax,
-            status: 'pending', notified: false, customerToken: customerToken || null, notifiedCustomer3h: false
+            status: 'pending', notified: false, customerToken: customerToken || activeUsers[`${socket.store}_${socket.username}`]?.fcmToken || null, notifiedCustomer3h: false
         };
         
         if (!store.reservations) store.reservations = [];
@@ -68,6 +68,18 @@ module.exports = function(socket, context, getMyStore) {
                 Logic.saveStoreToFirebase(socket.store, db, storesData);
                 io.to(socket.store).emit('reservations-update', store.reservations);
                 io.to(socket.store).emit('reservation-confirmed', { id: id });
+                if (r.customerToken) {
+                    Logic.sendPushNotification(
+                        { fcmToken: r.customerToken, role: 'customer', store: socket.store },
+                        "ΕΠΙΒΕΒΑΙΩΣΗ ΚΡΑΤΗΣΗΣ ✅",
+                        `Η κράτησή σας για ${r.date} στις ${r.time} (${r.pax} άτ.) έγινε δεκτή!`,
+                        { type: "info" },
+                        YOUR_DOMAIN,
+                        admin,
+                        3600,
+                        { storeName: socket.store, storesData, activeUsers, db }
+                    );
+                }
             }
         }
     });
@@ -116,8 +128,16 @@ module.exports = function(socket, context, getMyStore) {
             if (rIndex > -1) {
                 const r = store.reservations[rIndex];
                 if (r.customerToken) {
-                    Logic.sendPushNotification({ fcmToken: r.customerToken, role: 'customer' }, "ΑΚΥΡΩΣΗ ΚΡΑΤΗΣΗΣ ❌", `Η κράτησή σας για ${r.date} ${r.time} ακυρώθηκε από το κατάστημα.`, { type: "info" }, YOUR_DOMAIN, admin);
-                    Logic.sendPushNotification({ fcmToken: r.customerToken, role: 'customer', store: socket.store }, "ΑΚΥΡΩΣΗ ΚΡΑΤΗΣΗΣ ❌", `Η κράτησή σας για ${r.date} ${r.time} ακυρώθηκε από το κατάστημα.`, { type: "info" }, YOUR_DOMAIN, admin);
+                    Logic.sendPushNotification(
+                        { fcmToken: r.customerToken, role: 'customer', store: socket.store },
+                        "ΑΚΥΡΩΣΗ ΚΡΑΤΗΣΗΣ ❌",
+                        `Η κράτησή σας για ${r.date} ${r.time} ακυρώθηκε από το κατάστημα.`,
+                        { type: "info" },
+                        YOUR_DOMAIN,
+                        admin,
+                        3600,
+                        { storeName: socket.store, storesData, activeUsers, db }
+                    );
                 }
                 store.reservations.splice(rIndex, 1);
                 Logic.saveStoreToFirebase(socket.store, db, storesData);

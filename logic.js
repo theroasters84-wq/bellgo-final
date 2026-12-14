@@ -81,6 +81,67 @@ const MONTH_HYDRATION_NOT_FOUND_TTL_MS = 60 * 1000;
 const STATS_COMPACTION_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const STATS_COMPACTION_RECENT_EVENTS_LIMIT = 50;
 
+// ✅ Phase 4 (Push Notifications): Multi-Device, Global Token Uniqueness & Shift Hygiene
+const globalTokenOwners = new Map();
+const tokenUniquenessQueues = new Map();
+const MAX_DEVICES_PER_USER = 5;
+const DEFAULT_STALE_SHIFT_HOURS = 14;
+const ONLINE_DEVICE_GRACE_MS = 30 * 1000;
+const DEFAULT_SHIFT_HYGIENE = {
+    enabled: true,
+    autoEndShiftOnReset: true,
+    staleShiftHours: DEFAULT_STALE_SHIFT_HOURS,
+    includeAdminsInAutoOffDuty: false,
+    respectStoreClosedForStaff: false
+};
+
+const isMultiDevicePushDisabled = () => process.env.DISABLE_MULTI_DEVICE_PUSH === 'true';
+const isGlobalTokenUniquenessDisabled = () => process.env.DISABLE_GLOBAL_TOKEN_UNIQUENESS === 'true';
+const isShiftHygieneDisabled = () => process.env.DISABLE_SHIFT_HYGIENE === 'true';
+
+const hashFcmTokenInternal = (token) => {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+};
+
+const sanitizeDeviceIdInternal = (rawId) => {
+    if (rawId === null || rawId === undefined) return '';
+    const cleaned = String(rawId).trim().replace(/[^a-zA-Z0-9._:-]/g, '_');
+    if (!cleaned) return '';
+    return cleaned.slice(0, 80);
+};
+
+const normalizeShiftHygieneSettings = (raw) => {
+    const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const parsedHours = Number(src.staleShiftHours);
+    const staleShiftHours = Number.isFinite(parsedHours)
+        ? Math.min(48, Math.max(4, Math.floor(parsedHours)))
+        : DEFAULT_SHIFT_HYGIENE.staleShiftHours;
+    return {
+        enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_SHIFT_HYGIENE.enabled,
+        autoEndShiftOnReset: src.autoEndShiftOnReset !== undefined ? Boolean(src.autoEndShiftOnReset) : DEFAULT_SHIFT_HYGIENE.autoEndShiftOnReset,
+        staleShiftHours,
+        includeAdminsInAutoOffDuty: src.includeAdminsInAutoOffDuty !== undefined ? Boolean(src.includeAdminsInAutoOffDuty) : DEFAULT_SHIFT_HYGIENE.includeAdminsInAutoOffDuty,
+        respectStoreClosedForStaff: src.respectStoreClosedForStaff !== undefined ? Boolean(src.respectStoreClosedForStaff) : DEFAULT_SHIFT_HYGIENE.respectStoreClosedForStaff
+    };
+};
+
+const enqueueTokenUniquenessTask = (tokenHash, taskFn) => {
+    const prev = tokenUniquenessQueues.get(tokenHash) || Promise.resolve();
+    const next = prev
+        .catch(() => {})
+        .then(() => taskFn())
+        .catch((err) => {
+            console.warn(`⚠️ [TOKEN UNIQUENESS] Async reconciliation warning (${tokenHash.slice(0, 12)}):`, err && err.message ? err.message : err);
+        })
+        .finally(() => {
+            if (tokenUniquenessQueues.get(tokenHash) === next) {
+                tokenUniquenessQueues.delete(tokenHash);
+            }
+        });
+    tokenUniquenessQueues.set(tokenHash, next);
+    return next;
+};
+
 let cachedFirestoreDeleteSentinel = undefined;
 const getFirestoreDeleteSentinel = () => {
     if (cachedFirestoreDeleteSentinel !== undefined) {
@@ -491,6 +552,7 @@ const defaultSettings = {
     pos: { provider: '', id: '', key: '' }, 
     cashRegButtons: [], 
     reward: { enabled: false, gift: "Δωρεάν Προϊόν", target: 5 }, 
+    shiftHygiene: { ...DEFAULT_SHIFT_HYGIENE },
     features: {
         pack_chat: false,
         pack_manager: false,
@@ -913,16 +975,23 @@ module.exports = {
             return cachedStore;
         }
         console.log(`📥 Loading data for: ${storeName}`);
-        let data = { settings: { ...defaultSettings }, menu: [], orders: [], staffTokens: {}, wallets: {}, reservations: [] };
+        let data = { settings: { ...defaultSettings, shiftHygiene: { ...DEFAULT_SHIFT_HYGIENE } }, menu: [], orders: [], staffTokens: {}, staffDevices: {}, wallets: {}, reservations: [] };
 
         try {
             if (db) {
                 const doc = await db.collection('stores').doc(storeName).get();
                 if (doc.exists) {
                     const firebaseData = doc.data();
-                    if (firebaseData.settings) data.settings = { ...defaultSettings, ...firebaseData.settings };
+                    if (firebaseData.settings) {
+                        data.settings = {
+                            ...defaultSettings,
+                            ...firebaseData.settings,
+                            shiftHygiene: normalizeShiftHygieneSettings(firebaseData.settings.shiftHygiene)
+                        };
+                    }
                     if (firebaseData.menu) data.menu = firebaseData.menu;
                     if (firebaseData.staffTokens) data.staffTokens = firebaseData.staffTokens;
+                    if (firebaseData.staffDevices && isPlainObject(firebaseData.staffDevices)) data.staffDevices = firebaseData.staffDevices;
                     if (firebaseData.stats) data.stats = firebaseData.stats;
                     if (firebaseData.wallets) data.wallets = firebaseData.wallets;
                     if (firebaseData.rewards) data.rewards = firebaseData.rewards;
@@ -956,6 +1025,7 @@ module.exports = {
             console.error(`❌ Error loading store ${storeName}:`, e.message);
         }
         storesData[storeName] = data;
+        this.hydrateStaffDevicesFromLegacyTokens(storeName, data, db, null);
         return data;
     },
 
@@ -1051,44 +1121,115 @@ module.exports = {
         return safe;
     },
 
-    async updateStoreClients(storeName, io, storesData, activeUsers, db) {
-        if (!storeName || !storesData[storeName]) return;
+    buildStaffList(storeName, storesData, activeUsers) {
+        if (!storeName || !storesData || !storesData[storeName]) return [];
         const store = storesData[storeName];
-        
-        let activeList = Object.values(activeUsers)
-            .filter(u => u.store === storeName && this.normalizeRole(u.role, 'customer') !== 'customer');
+        const safeActiveUsers = (activeUsers && typeof activeUsers === 'object') ? activeUsers : {};
+
+        let activeList = Object.values(safeActiveUsers)
+            .filter(u => u && u.store === storeName && this.normalizeRole(u.role, 'customer') !== 'customer');
 
         let list = [];
         const seenUsers = new Set();
 
+        const now = Date.now();
         activeList.forEach(u => {
+            if (!u.username) return;
             const lower = u.username.toLowerCase();
             if (!seenUsers.has(lower)) {
                 seenUsers.add(lower);
-                list.push({ 
-                    name: u.username, username: u.username, role: this.normalizeRole(u.role, 'waiter'), status: u.status, 
+                const dutyState = this.evaluateUserDutyState(store, u.username, u, now);
+                const deviceCount = this.countUserDevices(store, u.username, u);
+                list.push({
+                    name: u.username, username: u.username, role: this.normalizeRole(u.role, 'waiter'), status: u.status,
                     isRinging: u.isRinging, alarmFailed: u.alarmFailed, alarmReceived: u.alarmReceived, isAndroid: u.isAndroid,
-                    secondsSinceSeen: (Date.now() - u.lastSeen) / 1000 
+                    secondsSinceSeen: (now - u.lastSeen) / 1000,
+                    dutyStatus: dutyState.dutyStatus,
+                    dutyReason: dutyState.dutyReason,
+                    deviceCount
                 });
             }
         });
 
-        if (store.staffTokens) {
-            Object.keys(store.staffTokens).forEach(username => {
-                if (!seenUsers.has(username.toLowerCase())) {
-                    const tokenData = store.staffTokens[username];
-                    const tokenRole = this.normalizeRole(tokenData && tokenData.role, 'waiter');
-                    if (tokenRole !== 'admin' && tokenRole !== 'customer') {
-                        list.push({
-                            name: username, username: username, 
-                            role: tokenRole, 
-                            status: 'offline', isRinging: false 
-                        });
-                        seenUsers.add(username.toLowerCase());
-                    }
+        const persistedUsers = new Map();
+        if (store.staffDevices && isPlainObject(store.staffDevices)) {
+            Object.entries(store.staffDevices).forEach(([username, record]) => {
+                if (username && isPlainObject(record)) {
+                    persistedUsers.set(username, record.role);
                 }
             });
         }
+        if (store.staffTokens && isPlainObject(store.staffTokens)) {
+            Object.entries(store.staffTokens).forEach(([username, tokenData]) => {
+                if (username && !persistedUsers.has(username)) {
+                    persistedUsers.set(username, tokenData && tokenData.role);
+                }
+            });
+        }
+
+        persistedUsers.forEach((rawRole, username) => {
+            if (!seenUsers.has(username.toLowerCase())) {
+                const tokenRole = this.normalizeRole(rawRole, 'waiter');
+                if (tokenRole !== 'admin' && tokenRole !== 'customer') {
+                    const dutyState = this.evaluateUserDutyState(store, username, null, now);
+                    const deviceCount = this.countUserDevices(store, username, null);
+                    list.push({
+                        name: username, username: username,
+                        role: tokenRole,
+                        status: 'offline', isRinging: false,
+                        dutyStatus: dutyState.dutyStatus,
+                        dutyReason: dutyState.dutyReason,
+                        deviceCount
+                    });
+                    seenUsers.add(username.toLowerCase());
+                }
+            }
+        });
+
+        return list;
+    },
+
+    broadcastStaffList(storeName, io, storesData, activeUsers) {
+        if (!storeName || !io || !storesData || !storesData[storeName]) return [];
+        const list = this.buildStaffList(storeName, storesData, activeUsers);
+        io.to(`${storeName}__admin`).emit('staff-list-update', list);
+        io.to(`${storeName}__staff`).emit('staff-list-update', list);
+        return list;
+    },
+
+    sendInitialStoreSnapshot(socket, storeName, storesData, activeUsers, options = {}) {
+        if (!socket || !storeName || !storesData || !storesData[storeName]) return;
+        const store = storesData[storeName];
+        const normalizedRole = this.normalizeRole(socket.role, 'customer');
+
+        socket.emit('menu-update', store.menu || []);
+        socket.emit('orders-update', store.orders || []);
+        socket.emit('store-settings-update', this.sanitizeSettingsForRole(store.settings, normalizedRole));
+
+        if (this.isStaffRole(normalizedRole)) {
+            socket.emit('wallet-update', store.wallets || {});
+            if (options && options.includeStaffList) {
+                socket.emit('staff-list-update', this.buildStaffList(storeName, storesData, activeUsers));
+            }
+        }
+    },
+
+    async updateStoreClients(storeName, io, storesData, activeUsers, db, options = {}) {
+        if (!storeName || !storesData || !storesData[storeName]) return;
+        const store = storesData[storeName];
+        const opts = (options && typeof options === 'object') ? options : {};
+        const staffOnly = Boolean(opts.staffOnly);
+        const persist = opts.persist !== undefined ? Boolean(opts.persist) : !staffOnly;
+
+        if (staffOnly) {
+            this.broadcastStaffList(storeName, io, storesData, activeUsers);
+            if (persist) {
+                await this.saveStoreToFirebase(storeName, db, storesData);
+            }
+            return;
+        }
+
+        const list = this.buildStaffList(storeName, storesData, activeUsers);
 
         io.to(storeName).emit('staff-list-update', list);
         io.to(storeName).emit('orders-update', store.orders);
@@ -1098,7 +1239,9 @@ module.exports = {
         io.to(`${storeName}__customer`).emit('store-settings-update', this.sanitizeSettingsForRole(store.settings, 'customer'));
         io.to(storeName).emit('wallet-update', store.wallets || {});
         
-        await this.saveStoreToFirebase(storeName, db, storesData);
+        if (persist) {
+            await this.saveStoreToFirebase(storeName, db, storesData);
+        }
     },
 
     updateStoreStats(store, order) {
@@ -2128,37 +2271,1658 @@ module.exports = {
         return resolved;
     },
 
-    sendPushNotification(target, title, body, dataPayload = { type: "alarm" }, YOUR_DOMAIN, admin) {
-        if (target && target.fcmToken) { 
-            const targetRole = this.normalizeRole(target.role, 'waiter');
-            let targetUrl = "/staff/app";
-            if (targetRole === 'admin') targetUrl = "/manage/premium.html";
-            else if (targetRole === 'kitchen') targetUrl = "/manage/kitchen.html";
-            else if (targetRole === 'driver') targetUrl = "/staff/driver";
-            
-            // ✅ NEW: Append Order ID if available (for auto-open)
-            if (dataPayload.orderId && (targetRole === 'admin' || targetRole === 'kitchen')) {
-                targetUrl += `?orderId=${dataPayload.orderId}`;
+    /* ---------------- PHASE 4: MULTI-DEVICE PUSH, GLOBAL TOKEN UNIQUENESS & SHIFT HYGIENE ---------------- */
+    resetPushPhase4State() {
+        globalTokenOwners.clear();
+        tokenUniquenessQueues.clear();
+    },
+
+    getGlobalTokenOwnersSnapshot() {
+        const out = {};
+        for (const [hash, owner] of globalTokenOwners.entries()) {
+            out[hash] = { ...owner };
+        }
+        return out;
+    },
+
+    normalizeShiftHygieneSettings(raw) {
+        return normalizeShiftHygieneSettings(raw);
+    },
+
+    hashFcmToken(token) {
+        if (typeof token !== 'string' || !token.trim()) return '';
+        return hashFcmTokenInternal(token.trim());
+    },
+
+    resolveDeviceKey({ deviceId = null, token = null, isNative = false, isAndroid = false, socket = null } = {}) {
+        const cleanDeviceId = sanitizeDeviceIdInternal(deviceId);
+        if (cleanDeviceId) {
+            return cleanDeviceId.startsWith('dev:') ? cleanDeviceId : `dev:${cleanDeviceId}`;
+        }
+
+        const existingKey = (socket && typeof socket.deviceKey === 'string') ? socket.deviceKey : '';
+        if (existingKey && existingKey.startsWith('dev:')) {
+            return existingKey;
+        }
+
+        const cleanToken = (typeof token === 'string') ? token.trim() : '';
+        if (cleanToken) {
+            return `tok:${hashFcmTokenInternal(cleanToken).slice(0, 16)}`;
+        }
+
+        if (existingKey) {
+            return existingKey;
+        }
+
+        const platformTag = isNative ? 'native' : (isAndroid ? 'android' : 'web');
+        const sockTag = (socket && socket.id) ? sanitizeDeviceIdInternal(socket.id) : String(Date.now());
+        return `legacy:${platformTag}:${sockTag}`;
+    },
+
+    deleteStoreStaffDeviceFromFirestore(storeName, username, deviceKey, db, admin) {
+        if (!db || !storeName || !username || !deviceKey) return;
+        const deleteSentinel = (
+            admin &&
+            admin.firestore &&
+            admin.firestore.FieldValue &&
+            typeof admin.firestore.FieldValue.delete === 'function'
+        )
+            ? admin.firestore.FieldValue.delete()
+            : getFirestoreDeleteSentinel();
+        if (!deleteSentinel) return;
+
+        const docRef = db.collection('stores').doc(storeName);
+        const FieldPathCtor = (admin && admin.firestore && typeof admin.firestore.FieldPath === 'function')
+            ? admin.firestore.FieldPath
+            : null;
+
+        try {
+            if (FieldPathCtor) {
+                const fieldPath = new FieldPathCtor('staffDevices', String(username), 'devices', String(deviceKey));
+                return Promise.resolve(docRef.update(fieldPath, deleteSentinel))
+                    .catch(e => console.log("Firestore device delete error (ignored):", e && e.message ? e.message : e));
+            }
+            if (!String(username).includes('.') && !String(deviceKey).includes('.')) {
+                return Promise.resolve(docRef.update({ [`staffDevices.${username}.devices.${deviceKey}`]: deleteSentinel }))
+                    .catch(e => console.log("Firestore device delete error (ignored):", e && e.message ? e.message : e));
+            }
+        } catch (e) {
+            console.log("Firestore device delete error (ignored):", e && e.message ? e.message : e);
+        }
+    },
+
+    deleteStoreStaffDevicesUserFromFirestore(storeName, username, db, admin) {
+        if (!db || !storeName || !username) return;
+        const deleteSentinel = (
+            admin &&
+            admin.firestore &&
+            admin.firestore.FieldValue &&
+            typeof admin.firestore.FieldValue.delete === 'function'
+        )
+            ? admin.firestore.FieldValue.delete()
+            : getFirestoreDeleteSentinel();
+        if (!deleteSentinel) return;
+
+        const docRef = db.collection('stores').doc(storeName);
+        const FieldPathCtor = (admin && admin.firestore && typeof admin.firestore.FieldPath === 'function')
+            ? admin.firestore.FieldPath
+            : null;
+
+        try {
+            if (FieldPathCtor) {
+                const fieldPath = new FieldPathCtor('staffDevices', String(username));
+                return Promise.resolve(docRef.update(fieldPath, deleteSentinel))
+                    .catch(e => console.log("Firestore staffDevices user delete error (ignored):", e && e.message ? e.message : e));
+            }
+            if (!String(username).includes('.')) {
+                return Promise.resolve(docRef.update({ [`staffDevices.${username}`]: deleteSentinel }))
+                    .catch(e => console.log("Firestore staffDevices user delete error (ignored):", e && e.message ? e.message : e));
+            }
+        } catch (e) {
+            console.log("Firestore staffDevices user delete error (ignored):", e && e.message ? e.message : e);
+        }
+    },
+
+    ensureUserDeviceRecord(store, username, role = 'waiter', now = Date.now()) {
+        if (!store || !username) return null;
+        if (!isPlainObject(store.staffDevices)) store.staffDevices = {};
+        let record = store.staffDevices[username];
+        if (!isPlainObject(record)) {
+            const legacy = (store.staffTokens && isPlainObject(store.staffTokens[username])) ? store.staffTokens[username] : null;
+            record = {
+                role: this.normalizeRole(role || (legacy && legacy.role), 'waiter'),
+                dutyStatus: 'on_duty',
+                dutyReason: null,
+                dutyUpdatedAt: now,
+                shiftStartedAt: now,
+                devices: {}
+            };
+            if (legacy && typeof legacy.token === 'string' && legacy.token.trim()) {
+                const legacyToken = legacy.token.trim();
+                const legacyDevKey = `tok:${hashFcmTokenInternal(legacyToken).slice(0, 16)}`;
+                record.devices[legacyDevKey] = {
+                    token: legacyToken,
+                    role: this.normalizeRole(legacy.role, record.role),
+                    isNative: Boolean(legacy.isNative),
+                    isAndroid: Boolean(legacy.isNative),
+                    platform: legacy.isNative ? 'native-android' : 'unknown',
+                    updatedAt: now,
+                    lastSeenAt: now
+                };
+            }
+            store.staffDevices[username] = record;
+        } else {
+            if (!isPlainObject(record.devices)) record.devices = {};
+            if (!record.dutyStatus) record.dutyStatus = 'on_duty';
+            if (record.dutyReason === undefined) record.dutyReason = null;
+            if (!record.shiftStartedAt) record.shiftStartedAt = record.dutyUpdatedAt || now;
+            if (role) {
+                const normalizedRole = this.normalizeRole(role, record.role || 'waiter');
+                if (normalizedRole && normalizedRole !== 'customer') {
+                    record.role = normalizedRole;
+                }
+            }
+        }
+        return record;
+    },
+
+    hydrateStaffDevicesFromLegacyTokens(storeName, store, db = null, admin = null) {
+        if (!store || typeof store !== 'object') return false;
+        if (!isPlainObject(store.staffDevices)) store.staffDevices = {};
+        if (!isPlainObject(store.staffTokens)) store.staffTokens = {};
+
+        const now = Date.now();
+        let mutated = false;
+
+        // 1. Lazy hydration από legacy staffTokens για υφιστάμενα καταστήματα
+        Object.entries(store.staffTokens).forEach(([username, legacy]) => {
+            if (!username || !isPlainObject(legacy)) return;
+            const role = this.normalizeRole(legacy.role, 'waiter');
+            if (role === 'customer') return;
+            const token = (typeof legacy.token === 'string') ? legacy.token.trim() : '';
+            const record = this.ensureUserDeviceRecord(store, username, role, now);
+            if (!record) return;
+            if (token) {
+                const alreadyExists = Object.values(record.devices).some(d => d && d.token === token);
+                if (!alreadyExists) {
+                    const devKey = `tok:${hashFcmTokenInternal(token).slice(0, 16)}`;
+                    record.devices[devKey] = {
+                        token,
+                        role,
+                        isNative: Boolean(legacy.isNative),
+                        isAndroid: Boolean(legacy.isNative),
+                        platform: legacy.isNative ? 'native-android' : 'unknown',
+                        updatedAt: now,
+                        lastSeenAt: now
+                    };
+                }
+            }
+        });
+
+        // 2. Reconciliation με in-memory globalTokenOwners (αν κάποιο token ανήκει ήδη σε νεότερο κατάστημα)
+        if (!isGlobalTokenUniquenessDisabled()) {
+            Object.entries(store.staffDevices).forEach(([username, record]) => {
+                if (!isPlainObject(record) || !isPlainObject(record.devices)) return;
+                const role = this.normalizeRole(record.role, 'waiter');
+                if (role === 'customer') return;
+
+                Object.entries({ ...record.devices }).forEach(([devKey, dev]) => {
+                    const token = (dev && typeof dev.token === 'string') ? dev.token.trim() : '';
+                    if (!token) return;
+                    const tokenHash = hashFcmTokenInternal(token);
+                    const existingOwner = globalTokenOwners.get(tokenHash);
+                    const devUpdatedAt = Number(dev.updatedAt) || 0;
+
+                    if (existingOwner && (existingOwner.storeName !== storeName || existingOwner.username !== username)) {
+                        if (existingOwner.updatedAt >= devUpdatedAt) {
+                            // Το token ανήκει ήδη σε νεότερο κάτοχο — καθαρίζουμε το παλιό entry από το store που μόλις φορτώθηκε
+                            delete record.devices[devKey];
+                            mutated = true;
+                            if (db) {
+                                this.deleteStoreStaffDeviceFromFirestore(storeName, username, devKey, db, admin);
+                            }
+                            this.syncLegacyStaffTokenFromDevices(storeName, store, username, db, admin);
+                            console.log(`🧹 [TOKEN UNIQUENESS] Pruned stale hydrated token from store=${storeName}, user=${username} (owned by store=${existingOwner.storeName}, user=${existingOwner.username})`);
+                        } else {
+                            globalTokenOwners.set(tokenHash, {
+                                storeName,
+                                username,
+                                deviceKey: devKey,
+                                role,
+                                updatedAt: devUpdatedAt || now
+                            });
+                        }
+                    } else if (!existingOwner) {
+                        globalTokenOwners.set(tokenHash, {
+                            storeName,
+                            username,
+                            deviceKey: devKey,
+                            role,
+                            updatedAt: devUpdatedAt || now
+                        });
+                    }
+                });
+            });
+        }
+
+        return mutated;
+    },
+
+    syncLegacyStaffTokenFromDevices(storeName, store, username, db = null, admin = null) {
+        if (!store || !username) return false;
+        if (!isPlainObject(store.staffTokens)) store.staffTokens = {};
+
+        const record = (isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]))
+            ? store.staffDevices[username]
+            : null;
+        const devicesMap = (record && isPlainObject(record.devices)) ? record.devices : {};
+
+        const validDevices = Object.entries(devicesMap)
+            .filter(([, d]) => d && typeof d.token === 'string' && d.token.trim())
+            .map(([key, d]) => ({ key, ...d, token: d.token.trim() }));
+
+        if (validDevices.length === 0) {
+            const hadLegacy = hasOwn(store.staffTokens, username);
+            if (hadLegacy) {
+                delete store.staffTokens[username];
+                if (db) {
+                    this.deleteStoreStaffTokenFromFirestore(storeName, username, db, admin);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // Προτεραιότητα στο Native APK token για το legacy staffTokens, αλλιώς το πιο πρόσφατο
+        validDevices.sort((a, b) => {
+            const nativeDiff = (b.isNative ? 1 : 0) - (a.isNative ? 1 : 0);
+            if (nativeDiff !== 0) return nativeDiff;
+            return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+        });
+
+        const chosen = validDevices[0];
+        const nextEntry = {
+            token: chosen.token,
+            role: this.normalizeRole(chosen.role || (record && record.role), 'waiter'),
+            isNative: Boolean(chosen.isNative)
+        };
+
+        const existing = store.staffTokens[username];
+        const unchanged = Boolean(
+            existing &&
+            existing.token === nextEntry.token &&
+            existing.role === nextEntry.role &&
+            Boolean(existing.isNative) === nextEntry.isNative
+        );
+
+        if (!unchanged) {
+            store.staffTokens[username] = nextEntry;
+            return true;
+        }
+        return false;
+    },
+
+    upsertStaffDevice({
+        storeName,
+        store,
+        username,
+        deviceKey,
+        token = null,
+        role = 'waiter',
+        isNative = false,
+        isAndroid = false,
+        platform = 'unknown',
+        now = Date.now(),
+        activeUser = null,
+        db = null,
+        admin = null
+    } = {}) {
+        if (!store || !username || !deviceKey) return { changed: false, record: null };
+        const normalizedRole = this.normalizeRole(role, 'waiter');
+        if (normalizedRole === 'customer') return { changed: false, record: null };
+
+        const record = this.ensureUserDeviceRecord(store, username, normalizedRole, now);
+        if (!record) return { changed: false, record: null };
+
+        const cleanToken = (typeof token === 'string' && token.trim()) ? token.trim() : null;
+        let changed = false;
+
+        if (record.role !== normalizedRole) {
+            record.role = normalizedRole;
+            changed = true;
+        }
+
+        // Προσωρινά legacy:... keys χωρίς token διατηρούνται μόνο in-memory (activeUsers.sessions) έως ότου φτάσει το token
+        if (deviceKey.startsWith('legacy:') && !cleanToken) {
+            return { changed, record };
+        }
+
+        // Καθαρισμός τυχόν προηγούμενου προσωρινού legacy deviceKey από το persisted map
+        if (activeUser && isPlainObject(record.devices)) {
+            Object.entries({ ...record.devices }).forEach(([k, d]) => {
+                if (k !== deviceKey && k.startsWith('legacy:') && (!d || !d.token)) {
+                    delete record.devices[k];
+                    changed = true;
+                    if (db && storeName) {
+                        this.deleteStoreStaffDeviceFromFirestore(storeName, username, k, db, admin);
+                    }
+                }
+            });
+        }
+
+        // 1. Deduplicate ίδιο token κάτω από άλλο deviceKey του ίδιου χρήστη (π.χ. clear localStorage / legacy migration)
+        if (cleanToken) {
+            Object.entries({ ...record.devices }).forEach(([otherKey, otherDev]) => {
+                if (otherKey !== deviceKey && otherDev && otherDev.token === cleanToken) {
+                    delete record.devices[otherKey];
+                    changed = true;
+                    if (db && storeName) {
+                        this.deleteStoreStaffDeviceFromFirestore(storeName, username, otherKey, db, admin);
+                    }
+                }
+            });
+        }
+
+        const existingDev = record.devices[deviceKey];
+        const nextToken = cleanToken || (existingDev ? existingDev.token : null);
+        const nextIsNative = Boolean(isNative);
+        const nextIsAndroid = Boolean(isAndroid || nextIsNative);
+        const nextPlatform = platform && platform !== 'unknown'
+            ? platform
+            : (existingDev && existingDev.platform ? existingDev.platform : (nextIsNative ? 'native-android' : (nextIsAndroid ? 'web-mobile' : 'unknown')));
+
+        const devChanged = !existingDev
+            || (existingDev.token || null) !== (nextToken || null)
+            || existingDev.role !== normalizedRole
+            || Boolean(existingDev.isNative) !== nextIsNative
+            || Boolean(existingDev.isAndroid) !== nextIsAndroid
+            || existingDev.platform !== nextPlatform;
+
+        if (devChanged) {
+            record.devices[deviceKey] = {
+                token: nextToken,
+                role: normalizedRole,
+                isNative: nextIsNative,
+                isAndroid: nextIsAndroid,
+                platform: nextPlatform,
+                updatedAt: now,
+                lastSeenAt: now
+            };
+            changed = true;
+        } else if (existingDev) {
+            existingDev.lastSeenAt = now;
+        }
+
+        // 2. Επιβολή ορίου MAX_DEVICES_PER_USER = 5 (eviction παλαιότερων ανενεργών, με προστασία Native συσκευών)
+        const deviceKeys = Object.keys(record.devices);
+        if (deviceKeys.length > MAX_DEVICES_PER_USER) {
+            const activeSessionKeys = new Set(
+                activeUser && isPlainObject(activeUser.sessions)
+                    ? Object.entries(activeUser.sessions)
+                        .filter(([, s]) => s && Array.isArray(s.socketIds) && s.socketIds.length > 0)
+                        .map(([k]) => k)
+                    : []
+            );
+
+            const ranked = deviceKeys
+                .filter(k => k !== deviceKey)
+                .map(k => ({ key: k, dev: record.devices[k] }))
+                .sort((a, b) => {
+                    const aActive = activeSessionKeys.has(a.key) ? 1 : 0;
+                    const bActive = activeSessionKeys.has(b.key) ? 1 : 0;
+                    if (aActive !== bActive) return aActive - bActive; // evict inactive first
+                    const aNative = (a.dev && a.dev.isNative) ? 1 : 0;
+                    const bNative = (b.dev && b.dev.isNative) ? 1 : 0;
+                    if (aNative !== bNative) return aNative - bNative; // keep native longer
+                    return (Number(a.dev && a.dev.lastSeenAt) || 0) - (Number(b.dev && b.dev.lastSeenAt) || 0);
+                });
+
+            const toEvictCount = deviceKeys.length - MAX_DEVICES_PER_USER;
+            for (let i = 0; i < toEvictCount && i < ranked.length; i++) {
+                const victimKey = ranked[i].key;
+                delete record.devices[victimKey];
+                changed = true;
+                if (db && storeName) {
+                    this.deleteStoreStaffDeviceFromFirestore(storeName, username, victimKey, db, admin);
+                }
+            }
+        }
+
+        // 3. Dual-Write συγχρονισμός προς legacy staffTokens[username]
+        if (this.syncLegacyStaffTokenFromDevices(storeName, store, username, db, admin)) {
+            changed = true;
+        }
+
+        return { changed, record };
+    },
+
+    removeStaffDevice({ storeName, store, username, deviceKey = null, token = null, db = null, admin = null } = {}) {
+        if (!store || !username) return { removed: false, remainingCount: 0, removedTokens: [] };
+        const cleanToken = (typeof token === 'string' && token.trim()) ? token.trim() : null;
+        const removedTokens = [];
+        let removed = false;
+
+        if (isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]) && isPlainObject(store.staffDevices[username].devices)) {
+            const devicesMap = store.staffDevices[username].devices;
+            Object.entries({ ...devicesMap }).forEach(([k, dev]) => {
+                const matchKey = Boolean(deviceKey && k === deviceKey);
+                const matchTok = Boolean(cleanToken && dev && dev.token === cleanToken);
+                if (matchKey || matchTok) {
+                    if (dev && typeof dev.token === 'string' && dev.token.trim()) {
+                        removedTokens.push(dev.token.trim());
+                    }
+                    delete devicesMap[k];
+                    removed = true;
+                    if (db && storeName) {
+                        this.deleteStoreStaffDeviceFromFirestore(storeName, username, k, db, admin);
+                    }
+                }
+            });
+        }
+
+        const remainingDevices = (isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]) && isPlainObject(store.staffDevices[username].devices))
+            ? Object.keys(store.staffDevices[username].devices)
+            : [];
+
+        if (remainingDevices.length === 0 && isPlainObject(store.staffDevices) && hasOwn(store.staffDevices, username)) {
+            delete store.staffDevices[username];
+            if (db && storeName) {
+                this.deleteStoreStaffDevicesUserFromFirestore(storeName, username, db, admin);
+            }
+        }
+
+        if (cleanToken && isPlainObject(store.staffTokens) && store.staffTokens[username] && store.staffTokens[username].token === cleanToken) {
+            if (!removedTokens.includes(cleanToken)) removedTokens.push(cleanToken);
+            removed = true;
+        }
+
+        this.syncLegacyStaffTokenFromDevices(storeName, store, username, db, admin);
+
+        removedTokens.forEach((tok) => {
+            this.releaseGlobalTokenOwnership(tok, storeName, username, db);
+        });
+
+        return { removed, remainingCount: remainingDevices.length, removedTokens };
+    },
+
+    releaseGlobalTokenOwnership(token, storeName, username, db = null) {
+        if (typeof token !== 'string' || !token.trim()) return;
+        const tokenHash = hashFcmTokenInternal(token.trim());
+        const existing = globalTokenOwners.get(tokenHash);
+        if (existing && existing.storeName === storeName && existing.username === username) {
+            globalTokenOwners.delete(tokenHash);
+            if (db && typeof db.collection === 'function') {
+                enqueueTokenUniquenessTask(tokenHash, async () => {
+                    const regRef = db.collection('fcmTokenRegistry').doc(tokenHash);
+                    const snap = await regRef.get();
+                    if (snap && snap.exists && typeof snap.data === 'function') {
+                        const docData = snap.data();
+                        if (docData && docData.storeName === storeName && docData.username === username) {
+                            await regRef.delete();
+                        }
+                    }
+                });
+            }
+        }
+    },
+
+    async purgeTokenFromRemoteStoreDoc(prevStoreName, prevUsername, token, db, admin) {
+        if (!db || !prevStoreName || !token) return false;
+        try {
+            const docRef = db.collection('stores').doc(prevStoreName);
+            const snap = await docRef.get();
+            if (!snap || !snap.exists || typeof snap.data !== 'function') return false;
+            const data = snap.data();
+            if (!isPlainObject(data)) return false;
+
+            let modified = false;
+            const cleanToken = token.trim();
+            const targetUsers = new Set();
+            if (prevUsername) targetUsers.add(prevUsername);
+            if (isPlainObject(data.staffDevices)) {
+                Object.keys(data.staffDevices).forEach(u => targetUsers.add(u));
+            }
+            if (isPlainObject(data.staffTokens)) {
+                Object.keys(data.staffTokens).forEach(u => targetUsers.add(u));
             }
 
-            if (targetRole === 'customer') {
-                targetUrl = target.store ? `/shop/${encodeURIComponent(target.store)}/` : "/order.html";
+            const deleteSentinel = (
+                admin &&
+                admin.firestore &&
+                admin.firestore.FieldValue &&
+                typeof admin.firestore.FieldValue.delete === 'function'
+            )
+                ? admin.firestore.FieldValue.delete()
+                : getFirestoreDeleteSentinel();
+
+            for (const u of targetUsers) {
+                const record = isPlainObject(data.staffDevices) && isPlainObject(data.staffDevices[u]) ? data.staffDevices[u] : null;
+                let userModified = false;
+
+                if (record && isPlainObject(record.devices)) {
+                    for (const [devKey, dev] of Object.entries({ ...record.devices })) {
+                        if (dev && dev.token === cleanToken) {
+                            delete record.devices[devKey];
+                            userModified = true;
+                            modified = true;
+                            await this.deleteStoreStaffDeviceFromFirestore(prevStoreName, u, devKey, db, admin);
+                        }
+                    }
+                    if (userModified && Object.keys(record.devices).length === 0) {
+                        await this.deleteStoreStaffDevicesUserFromFirestore(prevStoreName, u, db, admin);
+                    }
+                }
+
+                const legacyEntry = isPlainObject(data.staffTokens) && isPlainObject(data.staffTokens[u]) ? data.staffTokens[u] : null;
+                if (legacyEntry && legacyEntry.token === cleanToken) {
+                    modified = true;
+                    const remaining = (record && isPlainObject(record.devices))
+                        ? Object.values(record.devices).filter(d => d && typeof d.token === 'string' && d.token.trim())
+                        : [];
+                    if (remaining.length > 0) {
+                        remaining.sort((a, b) => {
+                            const nd = (b.isNative ? 1 : 0) - (a.isNative ? 1 : 0);
+                            if (nd !== 0) return nd;
+                            return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+                        });
+                        const replacement = {
+                            token: remaining[0].token.trim(),
+                            role: this.normalizeRole(remaining[0].role || (record && record.role), 'waiter'),
+                            isNative: Boolean(remaining[0].isNative)
+                        };
+                        await docRef.set({ staffTokens: { [u]: replacement } }, { merge: true });
+                    } else if (deleteSentinel) {
+                        await this.deleteStoreStaffTokenFromFirestore(prevStoreName, u, db, admin);
+                    }
+                }
             }
 
-            const msg = {
-                token: target.fcmToken,
-                
+            if (modified) {
+                console.log(`🧹 [TOKEN UNIQUENESS] Purged cross-store token from unloaded Firestore store=${prevStoreName}`);
+            }
+            return modified;
+        } catch (err) {
+            console.warn(`⚠️ [TOKEN UNIQUENESS] Remote store purge failed for store=${prevStoreName}:`, err && err.message ? err.message : err);
+            return false;
+        }
+    },
+
+    enforceGlobalTokenUniqueness({
+        token,
+        storeName,
+        username,
+        deviceKey,
+        role = 'waiter',
+        storesData = null,
+        activeUsers = null,
+        db = null,
+        admin = null,
+        io = null
+    } = {}) {
+        if (isGlobalTokenUniquenessDisabled()) return { cleanedCount: 0, asyncPromise: null };
+        if (typeof token !== 'string' || !token.trim()) return { cleanedCount: 0, asyncPromise: null };
+        const normalizedRole = this.normalizeRole(role, 'waiter');
+        if (normalizedRole === 'customer') return { cleanedCount: 0, asyncPromise: null };
+        if (!storeName || !username) return { cleanedCount: 0, asyncPromise: null };
+
+        const cleanToken = token.trim();
+        const tokenHash = hashFcmTokenInternal(cleanToken);
+        const now = Date.now();
+        let cleanedCount = 0;
+        const affectedStores = new Set();
+
+        // Βήμα 1: Άμεσος in-memory καθαρισμός σε ΟΛΑ τα φορτωμένα καταστήματα & activeUsers
+        if (storesData && isPlainObject(storesData)) {
+            Object.entries(storesData).forEach(([otherStoreName, otherStore]) => {
+                if (!isPlainObject(otherStore)) return;
+                let storeModified = false;
+
+                // 1a. Καθαρισμός σε staffDevices
+                if (isPlainObject(otherStore.staffDevices)) {
+                    Object.entries({ ...otherStore.staffDevices }).forEach(([otherUser, record]) => {
+                        if (!isPlainObject(record) || !isPlainObject(record.devices)) return;
+                        const isSameTargetUser = (otherStoreName === storeName && otherUser === username);
+                        let userModified = false;
+
+                        Object.entries({ ...record.devices }).forEach(([otherDevKey, dev]) => {
+                            if (!dev || dev.token !== cleanToken) return;
+                            if (isSameTargetUser && otherDevKey === deviceKey) return;
+
+                            delete record.devices[otherDevKey];
+                            cleanedCount++;
+                            userModified = true;
+                            storeModified = true;
+                            if (db) {
+                                this.deleteStoreStaffDeviceFromFirestore(otherStoreName, otherUser, otherDevKey, db, admin);
+                            }
+                            console.log(`🔒 [TOKEN UNIQUENESS] Evicted duplicate token from store=${otherStoreName}, user=${otherUser}, device=${otherDevKey} -> reassigned to store=${storeName}, user=${username}`);
+                        });
+
+                        if (!isSameTargetUser && Object.keys(record.devices).length === 0) {
+                            delete otherStore.staffDevices[otherUser];
+                            if (db) {
+                                this.deleteStoreStaffDevicesUserFromFirestore(otherStoreName, otherUser, db, admin);
+                            }
+                        }
+
+                        if (!isSameTargetUser && userModified) {
+                            this.syncLegacyStaffTokenFromDevices(otherStoreName, otherStore, otherUser, db, admin);
+                        }
+                    });
+                }
+
+                // 1b. Καθαρισμός σε legacy staffTokens (για entries που δεν είχαν ακόμα staffDevices)
+                if (isPlainObject(otherStore.staffTokens)) {
+                    Object.entries({ ...otherStore.staffTokens }).forEach(([otherUser, legacyEntry]) => {
+                        const isSameTargetUser = (otherStoreName === storeName && otherUser === username);
+                        if (isSameTargetUser) return;
+                        if (legacyEntry && legacyEntry.token === cleanToken) {
+                            cleanedCount++;
+                            storeModified = true;
+                            if (!this.syncLegacyStaffTokenFromDevices(otherStoreName, otherStore, otherUser, db, admin)) {
+                                delete otherStore.staffTokens[otherUser];
+                                if (db) {
+                                    this.deleteStoreStaffTokenFromFirestore(otherStoreName, otherUser, db, admin);
+                                }
+                            }
+                            console.log(`🔒 [TOKEN UNIQUENESS] Evicted legacy staffToken from store=${otherStoreName}, user=${otherUser} -> reassigned to store=${storeName}, user=${username}`);
+                        }
+                    });
+                }
+
+                if (storeModified) {
+                    affectedStores.add(otherStoreName);
+                    if (db) {
+                        this.saveStoreToFirebase(otherStoreName, db, storesData);
+                    }
+                }
+            });
+        }
+
+        // 1c. Καθαρισμός σε activeUsers (όλες οι άλλες εγγραφές / sessions με το ίδιο token)
+        if (activeUsers && isPlainObject(activeUsers)) {
+            Object.entries(activeUsers).forEach(([, u]) => {
+                if (!u || this.normalizeRole(u.role, 'customer') === 'customer') return;
+                const isSameTargetUser = (u.store === storeName && u.username === username);
+                let userTouched = false;
+
+                if (isPlainObject(u.sessions)) {
+                    Object.entries(u.sessions).forEach(([sKey, s]) => {
+                        if (!s || s.fcmToken !== cleanToken) return;
+                        if (isSameTargetUser && sKey === deviceKey) return;
+                        s.fcmToken = null;
+                        userTouched = true;
+                    });
+                }
+                if (!isSameTargetUser && u.fcmToken === cleanToken) {
+                    u.fcmToken = null;
+                    userTouched = true;
+                }
+                if (userTouched) {
+                    this.recomputeActiveUserAggregate(u);
+                    if (u.store) affectedStores.add(u.store);
+                }
+            });
+        }
+
+        if (io && storesData && activeUsers) {
+            affectedStores.forEach((sName) => {
+                if (sName !== storeName) {
+                    this.broadcastStaffList(sName, io, storesData, activeUsers);
+                }
+            });
+        }
+
+        // Βήμα 2: Global Registry Cache + Async Cross-Store Firestore Reconciliation (fcmTokenRegistry/{tokenHash})
+        const prevCachedOwner = globalTokenOwners.get(tokenHash);
+        const ownerUnchanged = Boolean(
+            prevCachedOwner &&
+            prevCachedOwner.storeName === storeName &&
+            prevCachedOwner.username === username &&
+            prevCachedOwner.deviceKey === deviceKey
+        );
+
+        const nextOwner = {
+            storeName,
+            username,
+            deviceKey,
+            role: normalizedRole,
+            updatedAt: now
+        };
+        globalTokenOwners.set(tokenHash, nextOwner);
+
+        let asyncPromise = null;
+        if (!ownerUnchanged && db && typeof db.collection === 'function') {
+            asyncPromise = enqueueTokenUniquenessTask(tokenHash, async () => {
+                const regRef = db.collection('fcmTokenRegistry').doc(tokenHash);
+                try {
+                    const snap = await regRef.get();
+                    if (snap && snap.exists && typeof snap.data === 'function') {
+                        const prevDoc = snap.data();
+                        if (
+                            prevDoc &&
+                            prevDoc.storeName &&
+                            (prevDoc.storeName !== storeName || prevDoc.username !== username)
+                        ) {
+                            // Αν το παλιό κατάστημα ΔΕΝ ήταν στη μνήμη, καθαρίζουμε απευθείας το Firestore doc του
+                            if (!storesData || !storesData[prevDoc.storeName]) {
+                                await this.purgeTokenFromRemoteStoreDoc(prevDoc.storeName, prevDoc.username, cleanToken, db, admin);
+                            }
+                        }
+                    }
+                    await regRef.set(nextOwner, { merge: true });
+                } catch (err) {
+                    console.warn(`⚠️ [TOKEN UNIQUENESS] Firestore registry sync failed (${tokenHash.slice(0, 12)}):`, err && err.message ? err.message : err);
+                }
+            });
+        }
+
+        return { cleanedCount, asyncPromise };
+    },
+
+    recomputeActiveUserAggregate(user) {
+        if (!user || typeof user !== 'object') return user;
+        if (!isPlainObject(user.sessions)) return user;
+
+        const sessions = Object.values(user.sessions).filter(Boolean);
+        if (sessions.length === 0) {
+            user.socketId = null;
+            user.status = 'offline';
+            return user;
+        }
+
+        const statusRank = { online: 4, background: 3, sleeping: 2, offline: 1 };
+        let bestStatus = 'offline';
+        let bestRank = 0;
+        let maxLastSeen = Number(user.lastSeen) || 0;
+        let latestSocketId = null;
+        let latestSocketSeen = -1;
+        let anyNative = false;
+        let anyAndroid = false;
+        let chosenToken = null;
+        let chosenTokenNative = false;
+        let chosenTokenSeen = -1;
+
+        for (const s of sessions) {
+            const st = s.status || 'offline';
+            const rank = statusRank[st] || 1;
+            if (rank > bestRank) {
+                bestRank = rank;
+                bestStatus = st;
+            }
+            const seen = Number(s.lastSeen) || 0;
+            if (seen > maxLastSeen) maxLastSeen = seen;
+            if (s.isNative) anyNative = true;
+            if (s.isAndroid || s.isNative) anyAndroid = true;
+
+            const activeSids = Array.isArray(s.socketIds) ? s.socketIds.filter(Boolean) : (s.socketId ? [s.socketId] : []);
+            if (activeSids.length > 0 && seen >= latestSocketSeen) {
+                latestSocketSeen = seen;
+                latestSocketId = activeSids[activeSids.length - 1];
+            }
+
+            if (typeof s.fcmToken === 'string' && s.fcmToken.trim()) {
+                const tokNative = Boolean(s.isNative);
+                if (!chosenToken || (tokNative && !chosenTokenNative) || (tokNative === chosenTokenNative && seen >= chosenTokenSeen)) {
+                    chosenToken = s.fcmToken.trim();
+                    chosenTokenNative = tokNative;
+                    chosenTokenSeen = seen;
+                }
+            }
+        }
+
+        user.status = bestStatus;
+        user.lastSeen = maxLastSeen || Date.now();
+        user.socketId = latestSocketId;
+        user.isNative = anyNative;
+        user.isAndroid = anyAndroid;
+        if (chosenToken !== null) {
+            user.fcmToken = chosenToken;
+        } else if (!sessions.some(s => s.fcmToken)) {
+            user.fcmToken = null;
+        }
+
+        return user;
+    },
+
+    upsertActiveUserSession(activeUsers, {
+        storeName,
+        username,
+        role = 'waiter',
+        socket = null,
+        deviceKey,
+        fcmToken = null,
+        status = 'online',
+        isNative = false,
+        isAndroid = false,
+        platform = 'unknown',
+        store = null,
+        now = Date.now()
+    } = {}) {
+        if (!activeUsers || !storeName || !username || !deviceKey) return null;
+        const key = `${storeName}_${username}`;
+        const normalizedRole = this.normalizeRole(role, 'waiter');
+        const prevUser = activeUsers[key];
+        const wasRinging = Boolean(prevUser && prevUser.isRinging);
+
+        let user = prevUser;
+        if (!user) {
+            user = {
+                store: storeName,
+                username,
+                role: normalizedRole,
+                socketId: socket ? socket.id : null,
+                fcmToken: fcmToken || null,
+                status,
+                lastSeen: now,
+                isRinging: false,
+                isNative: Boolean(isNative),
+                isAndroid: Boolean(isAndroid || isNative),
+                ringStartTime: undefined,
+                alarmReceived: false,
+                alarmFailed: false,
+                lastPushTime: undefined,
+                ringSource: null,
+                ringLocation: null,
+                sessions: {},
+                deviceLastPushTime: {}
+            };
+            activeUsers[key] = user;
+        } else {
+            user.role = normalizedRole;
+            if (!isPlainObject(user.sessions)) user.sessions = {};
+            if (!isPlainObject(user.deviceLastPushTime)) user.deviceLastPushTime = {};
+            if (!wasRinging) {
+                user.isRinging = false;
+                user.ringStartTime = undefined;
+                user.alarmReceived = false;
+                user.alarmFailed = false;
+                user.ringSource = null;
+                user.ringLocation = null;
+            }
+        }
+
+        // Promotion από προσωρινό legacy deviceKey στο ίδιο socket αν το socket πήρε τώρα deviceKey/token
+        if (socket && socket.deviceKey && socket.deviceKey !== deviceKey && user.sessions[socket.deviceKey]) {
+            const oldSess = user.sessions[socket.deviceKey];
+            const oldIsTemporary = socket.deviceKey.startsWith('legacy:') || (socket.deviceKey.startsWith('tok:') && deviceKey.startsWith('tok:'));
+            if (oldIsTemporary) {
+                if (!user.sessions[deviceKey]) {
+                    user.sessions[deviceKey] = { ...oldSess, deviceKey };
+                } else {
+                    const mergedSids = new Set([...(user.sessions[deviceKey].socketIds || []), ...(oldSess.socketIds || [])]);
+                    user.sessions[deviceKey].socketIds = Array.from(mergedSids);
+                }
+                delete user.sessions[socket.deviceKey];
+            } else if (Array.isArray(oldSess.socketIds)) {
+                oldSess.socketIds = oldSess.socketIds.filter(id => id !== socket.id);
+                oldSess.socketId = oldSess.socketIds.length > 0 ? oldSess.socketIds[oldSess.socketIds.length - 1] : null;
+            }
+        }
+
+        if (socket) {
+            socket.deviceKey = deviceKey;
+        }
+
+        const existingSess = user.sessions[deviceKey];
+        const persistedDev = (store && isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]) && isPlainObject(store.staffDevices[username].devices))
+            ? store.staffDevices[username].devices[deviceKey]
+            : null;
+        const resolvedToken = (typeof fcmToken === 'string' && fcmToken.trim())
+            ? fcmToken.trim()
+            : ((existingSess && existingSess.fcmToken) || (persistedDev && persistedDev.token) || null);
+
+        const socketIds = existingSess && Array.isArray(existingSess.socketIds) ? [...existingSess.socketIds] : [];
+        if (socket && socket.id && !socketIds.includes(socket.id)) {
+            socketIds.push(socket.id);
+        }
+
+        user.sessions[deviceKey] = {
+            deviceKey,
+            socketId: (socket && socket.id) ? socket.id : (existingSess ? existingSess.socketId : null),
+            socketIds,
+            fcmToken: resolvedToken,
+            role: normalizedRole,
+            isNative: isNative !== undefined ? Boolean(isNative) : Boolean((existingSess && existingSess.isNative) || (persistedDev && persistedDev.isNative)),
+            isAndroid: isAndroid !== undefined ? Boolean(isAndroid) : Boolean((existingSess && existingSess.isAndroid) || (persistedDev && persistedDev.isAndroid)),
+            platform: (platform && platform !== 'unknown') ? platform : ((existingSess && existingSess.platform) || (persistedDev && persistedDev.platform) || 'unknown'),
+            status: status || (existingSess && existingSess.status) || 'online',
+            lastSeen: now,
+            lastPushTime: existingSess ? existingSess.lastPushTime : undefined,
+            alarmReceived: existingSess ? Boolean(existingSess.alarmReceived) : false
+        };
+
+        // Ενημέρωση duty status cache από store
+        if (store && isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username])) {
+            user.dutyStatus = store.staffDevices[username].dutyStatus || 'on_duty';
+            user.dutyReason = store.staffDevices[username].dutyReason || null;
+            user.shiftStartedAt = store.staffDevices[username].shiftStartedAt || now;
+        } else if (!user.dutyStatus) {
+            user.dutyStatus = 'on_duty';
+            user.dutyReason = null;
+        }
+
+        this.recomputeActiveUserAggregate(user);
+        return user;
+    },
+
+    findActiveUserBySocket(activeUsers, socket) {
+        if (!activeUsers || !socket) return null;
+        if (socket.store && socket.username) {
+            const directKey = `${socket.store}_${socket.username}`;
+            const directUser = activeUsers[directKey];
+            if (directUser) {
+                if (directUser.socketId === socket.id) return { key: directKey, user: directUser };
+                if (isPlainObject(directUser.sessions)) {
+                    for (const [sKey, s] of Object.entries(directUser.sessions)) {
+                        if (s && (s.socketId === socket.id || (Array.isArray(s.socketIds) && s.socketIds.includes(socket.id)))) {
+                            return { key: directKey, user: directUser, deviceKey: sKey };
+                        }
+                    }
+                }
+            }
+        }
+        for (const [k, u] of Object.entries(activeUsers)) {
+            if (!u) continue;
+            if (isPlainObject(u.sessions)) {
+                for (const [sKey, s] of Object.entries(u.sessions)) {
+                    if (s && (s.socketId === socket.id || (Array.isArray(s.socketIds) && s.socketIds.includes(socket.id)))) {
+                        return { key: k, user: u, deviceKey: sKey };
+                    }
+                }
+            }
+            if (u.socketId === socket.id) {
+                return { key: k, user: u, deviceKey: socket.deviceKey || null };
+            }
+        }
+        return null;
+    },
+
+    getUserConnectedSocketIds(user) {
+        if (!user || typeof user !== 'object') return [];
+        const sids = new Set();
+        if (isPlainObject(user.sessions)) {
+            Object.values(user.sessions).forEach((s) => {
+                if (!s) return;
+                if (Array.isArray(s.socketIds)) {
+                    s.socketIds.forEach(id => { if (id) sids.add(id); });
+                } else if (s.socketId) {
+                    sids.add(s.socketId);
+                }
+            });
+        }
+        if (sids.size === 0 && user.socketId) {
+            sids.add(user.socketId);
+        }
+        return Array.from(sids);
+    },
+
+    emitToUserSockets(io, user, eventName, payload = undefined, excludeSocketId = null) {
+        if (!io || !user || !eventName) return 0;
+        const sids = this.getUserConnectedSocketIds(user);
+        let sent = 0;
+        for (const sid of sids) {
+            if (excludeSocketId && sid === excludeSocketId) continue;
+            if (payload !== undefined) {
+                io.to(sid).emit(eventName, payload);
+            } else {
+                io.to(sid).emit(eventName);
+            }
+            sent++;
+        }
+        return sent;
+    },
+
+    countUserDevices(store, username, activeUser = null) {
+        const keys = new Set();
+        if (store && isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]) && isPlainObject(store.staffDevices[username].devices)) {
+            Object.keys(store.staffDevices[username].devices).forEach(k => keys.add(k));
+        }
+        if (activeUser && isPlainObject(activeUser.sessions)) {
+            Object.keys(activeUser.sessions).forEach(k => keys.add(k));
+        }
+        if (keys.size === 0 && store && isPlainObject(store.staffTokens) && store.staffTokens[username] && store.staffTokens[username].token) {
+            return 1;
+        }
+        return keys.size;
+    },
+
+    evaluateUserDutyState(store, username, activeUser = null, now = Date.now()) {
+        if (isShiftHygieneDisabled()) {
+            return {
+                canReceiveBroadcastPush: true,
+                canReceiveDirectAlarm: true,
+                dutyStatus: 'on_duty',
+                dutyReason: null
+            };
+        }
+
+        const hygiene = normalizeShiftHygieneSettings(store && store.settings && store.settings.shiftHygiene);
+        if (!hygiene.enabled) {
+            return {
+                canReceiveBroadcastPush: true,
+                canReceiveDirectAlarm: true,
+                dutyStatus: 'on_duty',
+                dutyReason: null
+            };
+        }
+
+        const record = (store && isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]))
+            ? store.staffDevices[username]
+            : null;
+        const legacy = (store && isPlainObject(store.staffTokens) && isPlainObject(store.staffTokens[username]))
+            ? store.staffTokens[username]
+            : null;
+        const role = this.normalizeRole((activeUser && activeUser.role) || (record && record.role) || (legacy && legacy.role), 'waiter');
+
+        let dutyStatus = (record && record.dutyStatus) || (activeUser && activeUser.dutyStatus) || 'on_duty';
+        let dutyReason = (record && record.dutyReason !== undefined)
+            ? record.dutyReason
+            : ((activeUser && activeUser.dutyReason !== undefined) ? activeUser.dutyReason : null);
+
+        // Έλεγχος αδράνειας βάρδιας (staleShiftHours) μόνο για non-admin (ή αν includeAdminsInAutoOffDuty === true)
+        const subjectToAutoOffDuty = (role !== 'admin') || Boolean(hygiene.includeAdminsInAutoOffDuty);
+        if (dutyStatus !== 'off_duty' && subjectToAutoOffDuty && hygiene.staleShiftHours > 0) {
+            const hasLiveOnlineSession = Boolean(
+                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some(
+                    s => s && s.status === 'online' && Array.isArray(s.socketIds) && s.socketIds.length > 0 && (now - (Number(s.lastSeen) || 0)) < 300000
+                )
+            );
+            if (!hasLiveOnlineSession) {
+                let latestActivity = 0;
+                if (activeUser && Number(activeUser.lastSeen)) latestActivity = Math.max(latestActivity, Number(activeUser.lastSeen));
+                if (record && Number(record.shiftStartedAt)) latestActivity = Math.max(latestActivity, Number(record.shiftStartedAt));
+                if (record && Number(record.dutyUpdatedAt)) latestActivity = Math.max(latestActivity, Number(record.dutyUpdatedAt));
+                if (record && isPlainObject(record.devices)) {
+                    Object.values(record.devices).forEach(d => {
+                        if (d && Number(d.lastSeenAt)) latestActivity = Math.max(latestActivity, Number(d.lastSeenAt));
+                        if (d && Number(d.updatedAt)) latestActivity = Math.max(latestActivity, Number(d.updatedAt));
+                    });
+                }
+                const staleMs = hygiene.staleShiftHours * 60 * 60 * 1000;
+                if (latestActivity > 0 && (now - latestActivity) > staleMs) {
+                    dutyStatus = 'off_duty';
+                    dutyReason = 'stale';
+                    if (record) {
+                        record.dutyStatus = 'off_duty';
+                        record.dutyReason = 'stale';
+                        record.dutyUpdatedAt = now;
+                    }
+                    if (activeUser) {
+                        activeUser.dutyStatus = 'off_duty';
+                        activeUser.dutyReason = 'stale';
+                    }
+                }
+            }
+        }
+
+        if (dutyStatus === 'off_duty') {
+            return {
+                canReceiveBroadcastPush: false,
+                canReceiveDirectAlarm: dutyReason !== 'manual',
+                dutyStatus: 'off_duty',
+                dutyReason: dutyReason || 'manual'
+            };
+        }
+
+        if (hygiene.respectStoreClosedForStaff && store && store.settings && store.settings.statusStaff === false && role !== 'admin') {
+            return {
+                canReceiveBroadcastPush: false,
+                canReceiveDirectAlarm: true,
+                dutyStatus: 'on_duty',
+                dutyReason: 'store_closed'
+            };
+        }
+
+        return {
+            canReceiveBroadcastPush: true,
+            canReceiveDirectAlarm: true,
+            dutyStatus: 'on_duty',
+            dutyReason: null
+        };
+    },
+
+    setUserDutyStatus({
+        storeName,
+        store,
+        username,
+        status = 'on_duty',
+        reason = null,
+        activeUsers = null,
+        db = null,
+        io = null,
+        storesData = null,
+        persist = true,
+        now = Date.now()
+    } = {}) {
+        if (!store || !storeName || !username) return null;
+        const normalizedStatus = (status === 'off_duty') ? 'off_duty' : 'on_duty';
+        const resolvedReason = normalizedStatus === 'off_duty' ? (reason || 'manual') : null;
+        const key = `${storeName}_${username}`;
+        const activeUser = (activeUsers && activeUsers[key]) ? activeUsers[key] : null;
+        const resolvedRole = (activeUser && activeUser.role)
+            || (store.staffDevices && store.staffDevices[username] && store.staffDevices[username].role)
+            || (store.staffTokens && store.staffTokens[username] && store.staffTokens[username].role)
+            || 'waiter';
+
+        const record = this.ensureUserDeviceRecord(store, username, resolvedRole, now);
+        const changed = !record || record.dutyStatus !== normalizedStatus || record.dutyReason !== resolvedReason;
+
+        if (record) {
+            record.dutyStatus = normalizedStatus;
+            record.dutyReason = resolvedReason;
+            record.dutyUpdatedAt = now;
+            if (normalizedStatus === 'on_duty') {
+                record.shiftStartedAt = now;
+            }
+        }
+
+        if (activeUser) {
+            activeUser.dutyStatus = normalizedStatus;
+            activeUser.dutyReason = resolvedReason;
+            if (normalizedStatus === 'on_duty') {
+                activeUser.shiftStartedAt = now;
+            } else if (activeUser.isRinging) {
+                activeUser.isRinging = false;
+                activeUser.alarmFailed = false;
+                activeUser.alarmReceived = false;
+                activeUser.ringSource = null;
+                activeUser.ringLocation = null;
+                if (io) {
+                    this.emitToUserSockets(io, activeUser, 'stop-bell');
+                }
+            }
+            if (io) {
+                this.emitToUserSockets(io, activeUser, 'duty-status-update', {
+                    status: normalizedStatus,
+                    reason: resolvedReason,
+                    updatedAt: now
+                });
+            }
+        }
+
+        if (changed) {
+            if (persist && db && storesData) {
+                this.saveStoreToFirebase(storeName, db, storesData);
+            }
+            if (io && storesData && activeUsers) {
+                this.broadcastStaffList(storeName, io, storesData, activeUsers);
+            }
+        }
+
+        return { status: normalizedStatus, reason: resolvedReason, changed };
+    },
+
+    applyDailyResetShiftHygiene(storeName, store, activeUsers = null, io = null, now = Date.now()) {
+        if (isShiftHygieneDisabled() || !store) return { updatedUsers: [] };
+        const hygiene = normalizeShiftHygieneSettings(store.settings && store.settings.shiftHygiene);
+        if (!hygiene.enabled || !hygiene.autoEndShiftOnReset) return { updatedUsers: [] };
+
+        this.hydrateStaffDevicesFromLegacyTokens(storeName, store);
+        if (!isPlainObject(store.staffDevices)) return { updatedUsers: [] };
+
+        const updatedUsers = [];
+        Object.entries(store.staffDevices).forEach(([username, record]) => {
+            if (!isPlainObject(record)) return;
+            const role = this.normalizeRole(record.role, 'waiter');
+            if (role === 'customer') return;
+            if (role === 'admin' && !hygiene.includeAdminsInAutoOffDuty) return;
+            if (record.dutyStatus === 'off_duty') return;
+
+            const key = `${storeName}_${username}`;
+            const activeUser = activeUsers && activeUsers[key] ? activeUsers[key] : null;
+            const hasActiveOnlineSocket = Boolean(
+                activeUser && isPlainObject(activeUser.sessions) && Object.values(activeUser.sessions).some(
+                    s => s && s.status === 'online' && Array.isArray(s.socketIds) && s.socketIds.length > 0 && (now - (Number(s.lastSeen) || 0)) < 300000
+                )
+            );
+            if (hasActiveOnlineSocket) return;
+
+            record.dutyStatus = 'off_duty';
+            record.dutyReason = 'auto_reset';
+            record.dutyUpdatedAt = now;
+            if (activeUser) {
+                activeUser.dutyStatus = 'off_duty';
+                activeUser.dutyReason = 'auto_reset';
+                if (activeUser.isRinging) {
+                    activeUser.isRinging = false;
+                    activeUser.alarmFailed = false;
+                    activeUser.alarmReceived = false;
+                    activeUser.ringSource = null;
+                    activeUser.ringLocation = null;
+                    if (io) this.emitToUserSockets(io, activeUser, 'stop-bell');
+                }
+                if (io) {
+                    this.emitToUserSockets(io, activeUser, 'duty-status-update', {
+                        status: 'off_duty',
+                        reason: 'auto_reset',
+                        updatedAt: now
+                    });
+                }
+            }
+            updatedUsers.push(username);
+        });
+
+        if (updatedUsers.length > 0) {
+            console.log(`🌙 [SHIFT HYGIENE] Daily reset set ${updatedUsers.length} user(s) to auto off_duty for store=${storeName}: [${updatedUsers.join(', ')}]`);
+        }
+
+        return { updatedUsers };
+    },
+
+    getPushTargetsForUser(store, storeName, username, activeUsers = null, options = {}) {
+        if (!store || !storeName || !username) return [];
+        const {
+            respectDeviceOnline = true,
+            respectDuty = true,
+            isDirectCall = false,
+            force = false,
+            excludeSocketId = null,
+            io = null,
+            now = Date.now()
+        } = options;
+
+        const key = `${storeName}_${username}`;
+        const activeUser = (activeUsers && activeUsers[key]) ? activeUsers[key] : null;
+
+        if (respectDuty && !force) {
+            const duty = this.evaluateUserDutyState(store, username, activeUser, now);
+            if (isDirectCall ? !duty.canReceiveDirectAlarm : !duty.canReceiveBroadcastPush) {
+                return [];
+            }
+        }
+
+        const isSessionCurrentlyOnline = (session) => {
+            if (!session || session.status !== 'online') return false;
+            const sids = Array.isArray(session.socketIds) ? session.socketIds.filter(Boolean) : (session.socketId ? [session.socketId] : []);
+            if (sids.length === 0) return false;
+            if (io && io.sockets && io.sockets.sockets && typeof io.sockets.sockets.get === 'function') {
+                const anyConnected = sids.some(sid => {
+                    const s = io.sockets.sockets.get(sid);
+                    return Boolean(s && s.connected !== false);
+                });
+                if (!anyConnected) return false;
+            }
+            const lastSeen = Number(session.lastSeen) || 0;
+            if (lastSeen > 0 && (now - lastSeen) > Math.max(ONLINE_DEVICE_GRACE_MS, 60000)) {
+                return false;
+            }
+            return true;
+        };
+
+        const sessionContainsSocket = (session, targetSid) => {
+            if (!session || !targetSid) return false;
+            if (session.socketId === targetSid) return true;
+            return Array.isArray(session.socketIds) && session.socketIds.includes(targetSid);
+        };
+
+        // Fallback single-token mode αν ενεργοποιηθεί το env kill-switch DISABLE_MULTI_DEVICE_PUSH=true
+        if (isMultiDevicePushDisabled()) {
+            const legacy = (store.staffTokens && store.staffTokens[username]) ? store.staffTokens[username] : null;
+            const token = (legacy && legacy.token) || (activeUser && activeUser.fcmToken) || null;
+            if (!token || typeof token !== 'string' || !token.trim()) return [];
+            if (respectDeviceOnline && activeUser && activeUser.status === 'online') return [];
+            if (excludeSocketId && activeUser && activeUser.socketId === excludeSocketId) return [];
+            return [{
+                fcmToken: token.trim(),
+                role: this.normalizeRole((legacy && legacy.role) || (activeUser && activeUser.role), 'waiter'),
+                isNative: legacy && legacy.isNative !== undefined ? legacy.isNative : (activeUser ? activeUser.isNative : undefined),
+                store: storeName,
+                username,
+                deviceKey: `tok:${hashFcmTokenInternal(token.trim()).slice(0, 16)}`,
+                session: null
+            }];
+        }
+
+        // Συγκέντρωση όλων των συσκευών (staffDevices + active sessions + legacy staffTokens fallback), deduplicated ανά token
+        const candidatesByToken = new Map();
+        const record = (isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]))
+            ? store.staffDevices[username]
+            : null;
+        const sessionsMap = (activeUser && isPlainObject(activeUser.sessions)) ? activeUser.sessions : {};
+
+        const findSessionForDevice = (devKey, tok) => {
+            if (devKey && sessionsMap[devKey]) return sessionsMap[devKey];
+            if (tok) {
+                for (const s of Object.values(sessionsMap)) {
+                    if (s && s.fcmToken === tok) return s;
+                }
+            }
+            return null;
+        };
+
+        if (record && isPlainObject(record.devices)) {
+            Object.entries(record.devices).forEach(([devKey, dev]) => {
+                if (!dev || typeof dev.token !== 'string' || !dev.token.trim()) return;
+                const cleanTok = dev.token.trim();
+                const session = findSessionForDevice(devKey, cleanTok);
+                candidatesByToken.set(cleanTok, {
+                    fcmToken: cleanTok,
+                    role: this.normalizeRole(dev.role || record.role, 'waiter'),
+                    isNative: dev.isNative,
+                    store: storeName,
+                    username,
+                    deviceKey: devKey,
+                    session
+                });
+            });
+        }
+
+        Object.entries(sessionsMap).forEach(([devKey, sess]) => {
+            if (!sess || typeof sess.fcmToken !== 'string' || !sess.fcmToken.trim()) return;
+            const cleanTok = sess.fcmToken.trim();
+            if (!candidatesByToken.has(cleanTok)) {
+                candidatesByToken.set(cleanTok, {
+                    fcmToken: cleanTok,
+                    role: this.normalizeRole(sess.role || (activeUser && activeUser.role), 'waiter'),
+                    isNative: sess.isNative,
+                    store: storeName,
+                    username,
+                    deviceKey: devKey,
+                    session: sess
+                });
+            } else {
+                const existing = candidatesByToken.get(cleanTok);
+                if (!existing.session) existing.session = sess;
+            }
+        });
+
+        const legacy = (store.staffTokens && isPlainObject(store.staffTokens[username])) ? store.staffTokens[username] : null;
+        if (legacy && typeof legacy.token === 'string' && legacy.token.trim()) {
+            const cleanTok = legacy.token.trim();
+            if (!candidatesByToken.has(cleanTok)) {
+                const legacyDevKey = `tok:${hashFcmTokenInternal(cleanTok).slice(0, 16)}`;
+                const session = findSessionForDevice(legacyDevKey, cleanTok);
+                candidatesByToken.set(cleanTok, {
+                    fcmToken: cleanTok,
+                    role: this.normalizeRole(legacy.role, 'waiter'),
+                    isNative: legacy.isNative,
+                    store: storeName,
+                    username,
+                    deviceKey: legacyDevKey,
+                    session
+                });
+            }
+        }
+
+        const targets = [];
+        for (const candidate of candidatesByToken.values()) {
+            const sess = candidate.session;
+            if (excludeSocketId && sessionContainsSocket(sess, excludeSocketId)) {
+                continue;
+            }
+            if (respectDeviceOnline && isSessionCurrentlyOnline(sess)) {
+                // Φιμώνουμε ΜΟΝΟ τη συγκεκριμένη συσκευή που είναι ενεργά online — ΠΟΤΕ τις άλλες συσκευές του χρήστη!
+                continue;
+            }
+            targets.push(candidate);
+        }
+
+        return targets;
+    },
+
+    getStoreStaffUsernames(store) {
+        const users = new Map();
+        if (!store || typeof store !== 'object') return users;
+        if (isPlainObject(store.staffDevices)) {
+            Object.entries(store.staffDevices).forEach(([username, record]) => {
+                if (username && isPlainObject(record)) {
+                    users.set(username, this.normalizeRole(record.role, 'waiter'));
+                }
+            });
+        }
+        if (isPlainObject(store.staffTokens)) {
+            Object.entries(store.staffTokens).forEach(([username, entry]) => {
+                if (username && !users.has(username) && isPlainObject(entry)) {
+                    users.set(username, this.normalizeRole(entry.role, 'waiter'));
+                }
+            });
+        }
+        return users;
+    },
+
+    deleteStoreStaffTokenFromFirestore(storeName, username, db, admin) {
+        if (!db || !storeName || !username) return;
+        const deleteSentinel = (
+            admin &&
+            admin.firestore &&
+            admin.firestore.FieldValue &&
+            typeof admin.firestore.FieldValue.delete === 'function'
+        )
+            ? admin.firestore.FieldValue.delete()
+            : getFirestoreDeleteSentinel();
+        if (!deleteSentinel) return;
+
+        const docRef = db.collection('stores').doc(storeName);
+        const FieldPathCtor = (admin && admin.firestore && typeof admin.firestore.FieldPath === 'function')
+            ? admin.firestore.FieldPath
+            : null;
+
+        try {
+            if (FieldPathCtor) {
+                const fieldPath = new FieldPathCtor('staffTokens', String(username));
+                return Promise.resolve(docRef.update(fieldPath, deleteSentinel))
+                    .catch(e => console.log("Firestore delete error (ignored):", e && e.message ? e.message : e));
+            }
+            if (!String(username).includes('.')) {
+                return Promise.resolve(docRef.update({ [`staffTokens.${username}`]: deleteSentinel }))
+                    .catch(e => console.log("Firestore delete error (ignored):", e && e.message ? e.message : e));
+            }
+        } catch (e) {
+            console.log("Firestore delete error (ignored):", e && e.message ? e.message : e);
+        }
+    },
+
+    cleanupInvalidPushToken(target, failedToken, admin, cleanupContext = null) {
+        if (!failedToken) return false;
+        const ctx = (cleanupContext && typeof cleanupContext === 'object') ? cleanupContext : {};
+        const storeName = ctx.storeName || (target && target.store) || null;
+        const username = ctx.username || (target && target.username) || null;
+        const activeUsers = ctx.activeUsers || null;
+        const storesData = ctx.storesData || null;
+        let db = ctx.db || null;
+
+        if (!db && admin && typeof admin.firestore === 'function') {
+            try {
+                if (!Array.isArray(admin.apps) || admin.apps.length > 0) {
+                    db = admin.firestore();
+                }
+            } catch (_) {
+                db = null;
+            }
+        }
+
+        let cleaned = false;
+
+        if (target && target.fcmToken === failedToken) {
+            target.fcmToken = null;
+            cleaned = true;
+        }
+
+        if (activeUsers && storeName && username) {
+            const activeKey = `${storeName}_${username}`;
+            const activeUser = activeUsers[activeKey];
+            if (activeUser) {
+                if (isPlainObject(activeUser.sessions)) {
+                    Object.values(activeUser.sessions).forEach((s) => {
+                        if (s && s.fcmToken === failedToken) {
+                            s.fcmToken = null;
+                            cleaned = true;
+                        }
+                    });
+                }
+                if (activeUser.fcmToken === failedToken) {
+                    activeUser.fcmToken = null;
+                    cleaned = true;
+                }
+                this.recomputeActiveUserAggregate(activeUser);
+            }
+        }
+
+        const targetRole = this.normalizeRole(target && target.role, 'waiter');
+
+        if (targetRole !== 'customer' && storesData && storeName && username && storesData[storeName]) {
+            const store = storesData[storeName];
+            const targetDeviceKey = ctx.deviceKey || (target && target.deviceKey) || null;
+            let deviceRemoved = false;
+
+            if (isPlainObject(store.staffDevices) && isPlainObject(store.staffDevices[username]) && isPlainObject(store.staffDevices[username].devices)) {
+                const devicesMap = store.staffDevices[username].devices;
+                Object.entries({ ...devicesMap }).forEach(([devKey, dev]) => {
+                    if (dev && dev.token === failedToken) {
+                        delete devicesMap[devKey];
+                        deviceRemoved = true;
+                        cleaned = true;
+                        this.deleteStoreStaffDeviceFromFirestore(storeName, username, devKey, db, admin);
+                        console.log(`🧹 [PUSH CLEANUP] Removed invalid staff device token for store=${storeName}, username=${username}, device=${devKey}`);
+                    }
+                });
+                if (deviceRemoved && Object.keys(devicesMap).length === 0) {
+                    delete store.staffDevices[username];
+                    this.deleteStoreStaffDevicesUserFromFirestore(storeName, username, db, admin);
+                }
+            }
+
+            if (deviceRemoved) {
+                // Dual-write sync: αν υπάρχει άλλη υγιής συσκευή, ενημερώνουμε το legacy staffTokens με εκείνη· αλλιώς το διαγράφουμε
+                const legacyChanged = this.syncLegacyStaffTokenFromDevices(storeName, store, username, db, admin);
+                if (legacyChanged && db && store.staffTokens && store.staffTokens[username]) {
+                    this.saveStoreToFirebase(storeName, db, storesData);
+                }
+            } else if (store.staffTokens) {
+                const entry = store.staffTokens[username];
+                if (entry && entry.token === failedToken) {
+                    delete store.staffTokens[username];
+                    cleaned = true;
+                    this.deleteStoreStaffTokenFromFirestore(storeName, username, db, admin);
+                    console.log(`🧹 [PUSH CLEANUP] Removed invalid staff token for store=${storeName}, username=${username}`);
+                }
+            }
+
+            if (cleaned) {
+                this.releaseGlobalTokenOwnership(failedToken, storeName, username, db);
+            }
+            if (!cleaned && targetDeviceKey && isPlainObject(store.staffDevices) && store.staffDevices[username]?.devices?.[targetDeviceKey]?.token === failedToken) {
+                delete store.staffDevices[username].devices[targetDeviceKey];
+                cleaned = true;
+                this.deleteStoreStaffDeviceFromFirestore(storeName, username, targetDeviceKey, db, admin);
+                this.syncLegacyStaffTokenFromDevices(storeName, store, username, db, admin);
+                this.releaseGlobalTokenOwnership(failedToken, storeName, username, db);
+            }
+        }
+
+        if (targetRole === 'customer' && storesData && storeName && storesData[storeName] && Array.isArray(storesData[storeName].reservations)) {
+            let reservationUpdated = false;
+            storesData[storeName].reservations.forEach(r => {
+                if (r && r.customerToken === failedToken) {
+                    r.customerToken = null;
+                    reservationUpdated = true;
+                    cleaned = true;
+                }
+            });
+            if (reservationUpdated && db) {
+                this.saveStoreToFirebase(storeName, db, storesData);
+                console.log(`🧹 [PUSH CLEANUP] Cleared invalid customer reservation token for store=${storeName}`);
+            }
+        }
+
+        return cleaned;
+    },
+
+    sendPushNotification(target, title, body, dataPayload = { type: "alarm" }, YOUR_DOMAIN, admin, ttlSeconds = undefined, cleanupContext = null) {
+        if (!target || typeof target.fcmToken !== 'string' || !target.fcmToken.trim()) return;
+        if (!admin || typeof admin.messaging !== 'function') return;
+        if (Array.isArray(admin.apps) && admin.apps.length === 0) return;
+
+        const fcmToken = target.fcmToken.trim();
+        const safeDataPayload = (dataPayload && typeof dataPayload === 'object') ? dataPayload : { type: "alarm" };
+        const parsedTtl = (ttlSeconds !== undefined && ttlSeconds !== null) ? Number(ttlSeconds) : NaN;
+        const defaultTtlSeconds = safeDataPayload.type === 'info' ? 3600 : 60;
+        const resolvedTtlSeconds = (Number.isFinite(parsedTtl) && parsedTtl > 0)
+            ? Math.min(2419200, Math.max(1, Math.floor(parsedTtl)))
+            : defaultTtlSeconds;
+
+        const targetRole = this.normalizeRole(target.role, 'waiter');
+        let targetUrl = "/staff/app";
+        if (targetRole === 'admin') targetUrl = "/manage/premium.html";
+        else if (targetRole === 'kitchen') targetUrl = "/manage/kitchen.html";
+        else if (targetRole === 'driver') targetUrl = "/staff/driver";
+        
+        // ✅ NEW: Append Order ID if available (for auto-open)
+        if (safeDataPayload.orderId && (targetRole === 'admin' || targetRole === 'kitchen')) {
+            targetUrl += `?orderId=${safeDataPayload.orderId}`;
+        }
+
+        if (targetRole === 'customer') {
+            targetUrl = target.store ? `/shop/${encodeURIComponent(target.store)}/` : "/order.html";
+        }
+
+        if (safeDataPayload.type === 'logout') {
+            if (targetRole === 'admin' || targetRole === 'kitchen') {
+                targetUrl = "/manage/login.html";
+            } else if (targetRole !== 'customer') {
+                targetUrl = "/staff/login";
+            }
+        }
+
+        // Fail-safe υπέρ του Native APK:
+        // - isNative === true (Native Android APK) -> full native payload (100% ανέπαφο)
+        // - isNative === undefined για staff (legacy Firestore token) -> full native payload (fail-safe)
+        // - isNative === false ή customer Web/PWA -> data-only Web Push ώστε το sw.js να χειρίζεται αποκλειστικά την ειδοποίηση
+        const isWebPush = (target.isNative === false) || (targetRole === 'customer' && target.isNative !== true);
+
+        const filteredDataEntries = Object.entries(safeDataPayload)
+            .filter(([, v]) => v !== null && v !== undefined)
+            .map(([k, v]) => [k, String(v)]);
+        const normalizedData = {
+            type: "alarm",
+            ...Object.fromEntries(filteredDataEntries),
+            title: String(title || ''),
+            body: String(body || ''),
+            url: targetUrl,
+            role: targetRole
+        };
+        if (!normalizedData.targetStore && target.store !== null && target.store !== undefined && String(target.store).trim()) {
+            normalizedData.targetStore = String(target.store);
+        }
+        if (!normalizedData.targetUser && target.username !== null && target.username !== undefined && String(target.username).trim()) {
+            normalizedData.targetUser = String(target.username);
+        }
+
+        let msg;
+        if (isWebPush) {
+            msg = {
+                token: fcmToken,
+                webpush: {
+                    headers: {
+                        "Urgency": "high",
+                        "TTL": String(resolvedTtlSeconds)
+                    },
+                    fcm_options: { link: `${YOUR_DOMAIN}${targetUrl}` }
+                },
+                data: normalizedData
+            };
+        } else {
+            const apnsExpiration = String(Math.floor(Date.now() / 1000) + resolvedTtlSeconds);
+            msg = {
+                token: fcmToken,
                 android: { 
-                    priority: "high", 
+                    priority: "high",
+                    ttl: resolvedTtlSeconds * 1000,
+                    notification: { channelId: "bellgo_alarm_channel" }
                 },
                 webpush: { 
-                    headers: { "Urgency": "high" }, 
-                    fcm_options: { link: `${YOUR_DOMAIN}${targetUrl}` },
+                    headers: {
+                        "Urgency": "high",
+                        "TTL": String(resolvedTtlSeconds)
+                    }, 
+                    fcm_options: { link: `${YOUR_DOMAIN}${targetUrl}` }
                 },
                 apns: {
                     headers: {
                         'apns-priority': '10',
                         'apns-push-type': 'alert',
+                        'apns-expiration': apnsExpiration
                     },
                     payload: {
                         aps: {
@@ -2168,14 +3932,31 @@ module.exports = {
                         }
                     }
                 },
-                data: { type: "alarm", ...Object.fromEntries(Object.entries(dataPayload).map(([k, v]) => [k, String(v)])), title: title, body: body, url: targetUrl } // ✅ NEW: Ensure only string values
+                // ✅ FIX: ΠΑΝΤΑ στέλνουμε το notification payload για να ξυπνάει το Native App!
+                notification: { title: title, body: body },
+                data: normalizedData
             };
+        }
 
-            // ✅ FIX: ΠΑΝΤΑ στέλνουμε το notification payload για να ξυπνάει το Native App!
-            msg.notification = { title: title, body: body };
-            msg.android.notification = { channelId: "bellgo_alarm_channel" };
+        const invalidTokenCodes = new Set([
+            'messaging/registration-token-not-registered',
+            'messaging/invalid-registration-token',
+            'registration-token-not-registered',
+            'invalid-registration-token'
+        ]);
 
-            admin.messaging().send(msg).catch(e => console.log("Push Error:", e.message));
+        try {
+            const messagingInstance = admin.messaging();
+            if (!messagingInstance || typeof messagingInstance.send !== 'function') return;
+            Promise.resolve(messagingInstance.send(msg)).catch(e => {
+                const errCode = (e && (e.code || (e.errorInfo && e.errorInfo.code))) || '';
+                console.log("Push Error:", errCode ? `[${errCode}]` : "", e && e.message ? e.message : e);
+                if (invalidTokenCodes.has(errCode)) {
+                    this.cleanupInvalidPushToken(target, fcmToken, admin, cleanupContext);
+                }
+            });
+        } catch (e) {
+            console.log("Push Error:", e && e.message ? e.message : e);
         }
     },
 
@@ -2183,32 +3964,83 @@ module.exports = {
         const store = storesData[storeName];
         if (!store) return;
 
+        const now = Date.now();
+
         Object.values(activeUsers).filter(u => {
             const uRole = this.normalizeRole(u.role, 'customer');
             return u.store === storeName && (uRole === 'admin' || uRole === 'kitchen' || uRole === 'waiter');
         }).forEach(u => {
-            if (excludeSocketId && u.socketId === excludeSocketId) return;
             const uRole = this.normalizeRole(u.role, 'customer');
             
             // ✅ NEW: Αν ζητήθηκε skipAdmins (π.χ. παραγγελία από Admin), μην χτυπάς στους άλλους Admin
             if (skipAdmins && uRole === 'admin') return;
 
+            // ✅ Phase 4 (Shift Hygiene): Παράλειψη χρηστών εκτός βάρδιας σε αυτόματα broadcasts
+            const duty = this.evaluateUserDutyState(store, u.username, u, now);
+            if (!duty.canReceiveBroadcastPush) return;
+
+            const sids = this.getUserConnectedSocketIds(u);
+            const isOnlyExcludedSocket = Boolean(excludeSocketId && sids.length === 1 && sids[0] === excludeSocketId);
+            if (isOnlyExcludedSocket) return;
+
             u.isRinging = true;
-            if (u.socketId) io.to(u.socketId).emit('ring-bell', { source: title, location: location });
+            u.ringStartTime = now;
+            u.alarmReceived = false;
+            u.alarmFailed = false;
+            u.ringSource = title;
+            u.ringLocation = location;
+            this.emitToUserSockets(io, u, 'ring-bell', { source: title, location: location }, excludeSocketId);
         });
 
         if (!store.staffTokens) store.staffTokens = {};
-        Object.entries(store.staffTokens).forEach(([username, data]) => {
-            const dRole = this.normalizeRole(data && data.role, 'waiter');
+        const staffUsers = this.getStoreStaffUsernames(store);
+        staffUsers.forEach((dRole, username) => {
             if (dRole === 'admin' || dRole === 'kitchen' || dRole === 'waiter') {
                 // ✅ NEW: Skip Admins if requested
                 if (skipAdmins && dRole === 'admin') return;
 
-                // ✅ FIX: Αν είναι Online (ανοιχτή οθόνη), μην στέλνεις Push
-                const key = `${storeName}_${username}`;
-                if (activeUsers[key] && activeUsers[key].status === 'online') return;
+                const targets = this.getPushTargetsForUser(store, storeName, username, activeUsers, {
+                    respectDeviceOnline: true,
+                    respectDuty: true,
+                    excludeSocketId,
+                    io,
+                    now
+                });
+                if (targets.length === 0) return;
 
-                this.sendPushNotification({ fcmToken: data.token, role: dRole, isNative: data.isNative }, title, body, { type: "alarm", location: location, orderId: orderId }, YOUR_DOMAIN, admin);
+                const key = `${storeName}_${username}`;
+                if (activeUsers[key]) {
+                    activeUsers[key].lastPushTime = now;
+                    if (!isPlainObject(activeUsers[key].deviceLastPushTime)) {
+                        activeUsers[key].deviceLastPushTime = {};
+                    }
+                }
+
+                targets.forEach((pushTarget) => {
+                    if (pushTarget.session) {
+                        pushTarget.session.lastPushTime = now;
+                    }
+                    if (activeUsers[key] && pushTarget.deviceKey) {
+                        activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                    }
+                    this.sendPushNotification(
+                        {
+                            fcmToken: pushTarget.fcmToken,
+                            role: pushTarget.role || dRole,
+                            isNative: pushTarget.isNative,
+                            store: storeName,
+                            username,
+                            deviceKey: pushTarget.deviceKey
+                        },
+                        title,
+                        body,
+                        { type: "alarm", location: location, orderId: orderId },
+                        YOUR_DOMAIN,
+                        admin,
+                        undefined,
+                        { storeName, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers }
+                    );
+                });
             }
         });
     },

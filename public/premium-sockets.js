@@ -1,5 +1,6 @@
 import { DEFAULT_CATEGORIES } from './menu-presets.js';
 import { Sundromes } from './sundromes.js';
+import { PushNotifications, ShiftDuty } from './shared-utils.js?v=5';
 
 export function initPremiumSockets(App, userData) {
     if (!window.socket) {
@@ -16,19 +17,23 @@ export function initPremiumSockets(App, userData) {
 
     socket.on('connect', () => {
         document.getElementById('connDot').style.background = '#00E676';
+        const devMeta = PushNotifications.getDeviceMeta();
         // ✅ NEW: Send Status Immediately on Connect
-        socket.emit('set-user-status', document.hidden ? 'background' : 'online');
+        socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
         const isNative = !!window.Capacitor;
         socket.emit('join-store', { 
             storeName: userData.store, 
             username: userData.name, 
             role: userData.role, 
-            token: localStorage.getItem('fcm_token'), 
+            token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), 
+            deviceId: devMeta.deviceId,
+            platform: devMeta.platform,
             isNative: !!window.Capacitor,
             isAndroid: /android/i.test(navigator.userAgent),
             status: document.hidden ? 'background' : 'online'
         });
+        PushNotifications.flushPendingToken(socket);
 
         // ✅ ROBUST FETCH: Επαναλαμβανόμενο αίτημα ρυθμίσεων μέχρι να μας απαντήσει ο Server
         const fetchSettings = () => {
@@ -55,7 +60,9 @@ export function initPremiumSockets(App, userData) {
 
     // ✅ FIX: Αν είναι ήδη συνδεδεμένο, κάνε trigger το join χειροκίνητα
     if(socket.connected) {
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: localStorage.getItem('fcm_token'), isNative: !!window.Capacitor, isAndroid: /android/i.test(navigator.userAgent), status: document.hidden ? 'background' : 'online' });
+        const devMeta = PushNotifications.getDeviceMeta();
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: /android/i.test(navigator.userAgent), status: document.hidden ? 'background' : 'online' });
+        PushNotifications.flushPendingToken(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
         socket.emit('get-reservations');
     }
@@ -144,8 +151,6 @@ export function initPremiumSockets(App, userData) {
                 App.autoClosePrint = settings.autoClosePrint;
                 setChecked('switchAutoClosePrint', App.autoClosePrint);
             }
-            if(settings.expensePresets) App.expensePresets = settings.expensePresets;
-            if(settings.fixedExpenses) App.fixedExpenses = settings.fixedExpenses; // ✅ Load Fixed Expenses
             if(settings.staffWhitelist) App.staffWhitelist = settings.staffWhitelist;
             if(settings.whitelistEnabled !== undefined) App.whitelistEnabled = settings.whitelistEnabled;
             
@@ -248,6 +253,11 @@ export function initPremiumSockets(App, userData) {
                 }
             }
 
+            if (settings.shiftHygiene && typeof settings.shiftHygiene === 'object') {
+                App.shiftHygieneSettings = settings.shiftHygiene;
+                setChecked('switchShiftHygieneEnabled', settings.shiftHygiene.enabled !== false);
+            }
+
             if (window.App && window.App.applyFeatureVisibility) window.App.applyFeatureVisibility();
         }
     });
@@ -277,6 +287,20 @@ export function initPremiumSockets(App, userData) {
     socket.on('staff-list-update', (list) => {
         App.lastStaffList = list; 
         App.renderStaffList(list);
+    });
+
+    socket.on('duty-status-update', (data) => {
+        ShiftDuty.applyServerState(data);
+    });
+
+    socket.on('alarm-blocked-off-duty', (data) => {
+        if (!data || !data.target) return;
+        const msg = (window.App && window.App.t ? window.App.t('call_off_duty_confirm') : null)
+            || `Ο/Η ${data.target} είναι Εκτός Βάρδιας (Σίγαση).\nΘέλετε να στείλετε κλήση παρόλα αυτά;`;
+        if (confirm(msg.replace('{username}', data.target))) {
+            const sourceLabel = App.adminMode === 'kitchen' ? "👨‍🍳" : "💸";
+            socket.emit('trigger-alarm', { target: data.target, source: sourceLabel, force: true });
+        }
     });
     
     // ✅ NEW: Reservations Update
@@ -476,10 +500,18 @@ export function initPremiumSockets(App, userData) {
             }, 100);
         }
 
-        // ✅ FIX: Force reset and play, Fallback to Synth if AudioEngine is blocked
+        // ✅ FIX: Avoid resetting AudioEngine while actively ringing; fallback to Synth if AudioEngine is missing
         if(window.AudioEngine) {
-            window.AudioEngine.isRinging = false; 
-            window.AudioEngine.triggerAlarm(data ? data.source : null);
+            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
+                ? window.AudioEngine.isActivelyRinging()
+                : Boolean(window.AudioEngine.isRinging && (
+                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
+                    window.AudioEngine.synthInterval
+                ));
+            if (!isActivelyRinging) {
+                window.AudioEngine.isRinging = false;
+                window.AudioEngine.triggerAlarm(data ? data.source : null);
+            }
         } else {
             const audio = new Audio('/alert.mp3');
             audio.play().catch(e => {

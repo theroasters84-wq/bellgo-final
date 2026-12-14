@@ -38,7 +38,20 @@ module.exports = function(context) {
             const username = (data.username || '').trim();
             if (!storeName || !username) return;
 
-            if (tempBlacklist.has(`${storeName}_${username}`)) {
+            const resolvedRole = Logic.normalizeRole(data.role, 'waiter');
+            const isCustomer = resolvedRole === 'customer';
+            const incomingToken = (typeof data.token === 'string' && data.token.trim()) ? data.token.trim() : null;
+            const deviceKey = !isCustomer
+                ? Logic.resolveDeviceKey({
+                    deviceId: data.deviceId,
+                    token: incomingToken,
+                    isNative: data.isNative,
+                    isAndroid: data.isAndroid,
+                    socket
+                })
+                : `cust:${socket.id}`;
+
+            if (tempBlacklist.has(`${storeName}_${username}`) || (!isCustomer && tempBlacklist.has(`${storeName}_${username}::${deviceKey}`))) {
                 socket.emit('force-logout');
                 socket.disconnect(true);
                 return;
@@ -58,7 +71,8 @@ module.exports = function(context) {
 
             socket.store = storeName;
             socket.username = username;
-            socket.role = Logic.normalizeRole(data.role, 'waiter');
+            socket.role = resolvedRole;
+            socket.deviceKey = deviceKey;
 
             socket.join(storeName);
             if (socket.role === 'admin') {
@@ -68,36 +82,145 @@ module.exports = function(context) {
             } else {
                 socket.join(`${storeName}__staff`);
             }
-            console.log(`[🚀 JOIN] Ο ${username} (Role: ${socket.role}) μπήκε στο κατάστημα: ${storeName}`); 
+            console.log(`[🚀 JOIN] Ο ${username} (Role: ${socket.role}, Device: ${deviceKey}) μπήκε στο κατάστημα: ${storeName}`); 
 
+            const store = storesData[storeName];
             const key = `${storeName}_${username}`;
-            const wasRinging = activeUsers[key]?.isRinging || false;
-            const existingToken = activeUsers[key]?.fcmToken;
+            const prevUser = activeUsers[key];
+            const wasRinging = prevUser?.isRinging || false;
+            const prevSession = (!isCustomer && prevUser && prevUser.sessions) ? prevUser.sessions[deviceKey] : null;
+            const persistedDevice = (!isCustomer && store?.staffDevices?.[username]?.devices) ? store.staffDevices[username].devices[deviceKey] : null;
+            const staffTokenEntry = !isCustomer ? store?.staffTokens?.[username] : null;
+            const existingToken = prevSession?.fcmToken
+                || persistedDevice?.token
+                || (isCustomer ? prevUser?.fcmToken : null)
+                || (!isCustomer && !prevUser ? staffTokenEntry?.token : null)
+                || null;
+            const resolvedStatus = (data && data.status)
+                ? data.status
+                : (prevSession && prevSession.status === 'background'
+                    ? 'background'
+                    : (prevUser && !prevSession && prevUser.status === 'background' ? 'background' : "online"));
+            const resolvedIsNative = data.isNative !== undefined
+                ? Boolean(data.isNative)
+                : Boolean(prevSession?.isNative || persistedDevice?.isNative || staffTokenEntry?.isNative);
+            const resolvedIsAndroid = data.isAndroid !== undefined
+                ? Boolean(data.isAndroid)
+                : (prevSession?.isAndroid !== undefined ? prevSession.isAndroid : (persistedDevice?.isAndroid !== undefined ? persistedDevice.isAndroid : prevUser?.isAndroid));
+            const resolvedPlatform = (typeof data.platform === 'string' && data.platform.trim())
+                ? data.platform.trim()
+                : (resolvedIsNative ? 'native-android' : (resolvedIsAndroid ? 'web-mobile' : 'unknown'));
+            const existingRingSource = wasRinging ? (prevUser?.ringSource || null) : null;
+            const existingRingLocation = wasRinging ? (prevUser?.ringLocation || null) : null;
+            const now = Date.now();
 
-            activeUsers[key] = {
-                store: storeName, username, role: socket.role, socketId: socket.id,
-                fcmToken: data.token || existingToken, 
-                status: data.status || "online", lastSeen: Date.now(),
-                isRinging: wasRinging, isNative: data.isNative 
-            };
-
-            if (storesData[storeName]) {
-                if (!storesData[storeName].staffTokens) storesData[storeName].staffTokens = {};
-                const existing = storesData[storeName].staffTokens[username];
-                if (data.token || !existing) {
-                    storesData[storeName].staffTokens[username] = { 
-                        token: data.token || (existing ? existing.token : null), 
+            if (isCustomer) {
+                activeUsers[key] = {
+                    store: storeName, username, role: socket.role, socketId: socket.id,
+                    fcmToken: incomingToken || existingToken,
+                    status: resolvedStatus, lastSeen: now,
+                    isRinging: wasRinging, isNative: resolvedIsNative,
+                    isAndroid: resolvedIsAndroid,
+                    ringStartTime: wasRinging ? prevUser?.ringStartTime : undefined,
+                    alarmReceived: wasRinging ? Boolean(prevUser?.alarmReceived) : false,
+                    alarmFailed: wasRinging ? Boolean(prevUser?.alarmFailed) : false,
+                    lastPushTime: wasRinging ? prevUser?.lastPushTime : undefined,
+                    ringSource: existingRingSource,
+                    ringLocation: existingRingLocation
+                };
+            } else {
+                const resolvedToken = incomingToken || existingToken;
+                if (resolvedToken) {
+                    Logic.enforceGlobalTokenUniqueness({
+                        token: resolvedToken,
+                        storeName,
+                        username,
+                        deviceKey,
                         role: socket.role,
-                        isNative: data.isNative 
-                    };
-                    Logic.saveStoreToFirebase(storeName, db, storesData);
+                        storesData,
+                        activeUsers,
+                        db,
+                        admin,
+                        io
+                    });
+                }
+
+                const activeUser = Logic.upsertActiveUserSession(activeUsers, {
+                    storeName,
+                    username,
+                    role: socket.role,
+                    socket,
+                    deviceKey,
+                    fcmToken: resolvedToken,
+                    status: resolvedStatus,
+                    isNative: resolvedIsNative,
+                    isAndroid: resolvedIsAndroid,
+                    platform: resolvedPlatform,
+                    store,
+                    now
+                });
+
+                if (store) {
+                    const upsertResult = Logic.upsertStaffDevice({
+                        storeName,
+                        store,
+                        username,
+                        deviceKey,
+                        token: resolvedToken,
+                        role: socket.role,
+                        isNative: resolvedIsNative,
+                        isAndroid: resolvedIsAndroid,
+                        platform: resolvedPlatform,
+                        now,
+                        activeUser,
+                        db,
+                        admin
+                    });
+
+                    // Auto-resume από αυτόματο off_duty (auto_reset / stale) όταν ο χρήστης συνδέεται ενεργά online (συμβατό με Native APK!)
+                    let dutyChanged = false;
+                    const userRec = store.staffDevices && store.staffDevices[username];
+                    if (
+                        userRec &&
+                        userRec.dutyStatus === 'off_duty' &&
+                        userRec.dutyReason !== 'manual' &&
+                        resolvedStatus === 'online'
+                    ) {
+                        userRec.dutyStatus = 'on_duty';
+                        userRec.dutyReason = null;
+                        userRec.dutyUpdatedAt = now;
+                        userRec.shiftStartedAt = now;
+                        activeUser.dutyStatus = 'on_duty';
+                        activeUser.dutyReason = null;
+                        activeUser.shiftStartedAt = now;
+                        dutyChanged = true;
+                        console.log(`☀️ [SHIFT HYGIENE] Auto-resumed '${username}' to on_duty on active join (${storeName})`);
+                    }
+
+                    if (upsertResult.changed || dutyChanged) {
+                        Logic.saveStoreToFirebase(storeName, db, storesData);
+                    }
                 }
             }
 
-            socket.emit('menu-update', storesData[storeName].menu || []);
-            Logic.updateStoreClients(storeName, io, storesData, activeUsers, db);
+            Logic.sendInitialStoreSnapshot(socket, storeName, storesData, activeUsers);
+            if (!isCustomer) {
+                const dutyState = Logic.evaluateUserDutyState(store, username, activeUsers[key], now);
+                socket.emit('duty-status-update', {
+                    status: dutyState.dutyStatus,
+                    reason: dutyState.dutyReason,
+                    updatedAt: now
+                });
+                Logic.broadcastStaffList(storeName, io, storesData, activeUsers);
+            }
             if (wasRinging) {
-                socket.emit('ring-bell');
+                const dutyCheck = !isCustomer ? Logic.evaluateUserDutyState(store, username, activeUsers[key], now) : { canReceiveBroadcastPush: true };
+                if (dutyCheck.canReceiveBroadcastPush) {
+                    socket.emit('ring-bell', {
+                        source: existingRingSource || "ΣΥΣΤΗΜΑ",
+                        location: existingRingLocation || "ΕΠΑΝΑΦΟΡΑ"
+                    });
+                }
             }
           } catch (e) {
               console.error("❌ Join Store Error:", e);
@@ -124,7 +247,8 @@ module.exports = function(context) {
         socket.on('update-token', (data) => {
             if (!socket.store || !data) return;
             const isObj = typeof data === 'object' && data !== null;
-            const tokenValue = isObj ? data.token : (typeof data === 'string' ? data : null);
+            const rawTokenValue = isObj ? data.token : (typeof data === 'string' ? data : null);
+            const tokenValue = (typeof rawTokenValue === 'string' && rawTokenValue.trim()) ? rawTokenValue.trim() : null;
             if (!tokenValue) return;
 
             const requestedUsername = isObj ? (data.username || '').trim() : (socket.username || '').trim();
@@ -136,35 +260,126 @@ module.exports = function(context) {
             const key = `${socket.store}_${safeUsername}`;
             const socketNormalizedRole = Logic.normalizeRole(socket.role, 'waiter');
             let currentRole = socketNormalizedRole;
-            let currentIsNative = isObj ? !!data.isNative : false;
+            const hasExplicitIsNative = isObj && typeof data.isNative === 'boolean';
+            let currentIsNative = hasExplicitIsNative ? data.isNative : false;
+            const hasExplicitIsAndroid = isObj && typeof data.isAndroid === 'boolean';
+            let currentIsAndroid = hasExplicitIsAndroid ? data.isAndroid : currentIsNative;
+            const incomingDeviceId = isObj ? data.deviceId : null;
+            const incomingPlatform = (isObj && typeof data.platform === 'string' && data.platform.trim()) ? data.platform.trim() : 'unknown';
+            const isSelfSocket = (safeUsername === socket.username);
+
+            const store = storesData[socket.store];
+            const deviceKey = Logic.resolveDeviceKey({
+                deviceId: incomingDeviceId,
+                token: tokenValue,
+                isNative: currentIsNative,
+                isAndroid: currentIsAndroid,
+                socket: isSelfSocket ? socket : null
+            });
 
             if (activeUsers[key]) {
-                activeUsers[key].fcmToken = tokenValue;
                 currentRole = Logic.normalizeRole(activeUsers[key].role, socketNormalizedRole);
-                currentIsNative = activeUsers[key].isNative;
+                const existingSess = activeUsers[key].sessions && activeUsers[key].sessions[deviceKey];
+                if (!hasExplicitIsNative) {
+                    currentIsNative = existingSess ? Boolean(existingSess.isNative) : Boolean(activeUsers[key].isNative);
+                }
+                if (!hasExplicitIsAndroid) {
+                    currentIsAndroid = existingSess ? Boolean(existingSess.isAndroid) : Boolean(activeUsers[key].isAndroid || currentIsNative);
+                }
             }
-            if (storesData[socket.store]) {
-                if (!storesData[socket.store].staffTokens) {
-                    storesData[socket.store].staffTokens = {};
-                }
-                const existing = storesData[socket.store].staffTokens[safeUsername];
-                if (!activeUsers[key] && existing) {
-                    currentRole = Logic.normalizeRole(existing.role, socketNormalizedRole);
-                    currentIsNative = existing.isNative;
-                }
-                if (isObj && data.role) {
-                    const requestedRole = Logic.normalizeRole(data.role, currentRole);
-                    // Αποτροπή κλιμάκωσης ρόλου σε admin από non-admin socket
-                    if (requestedRole !== 'admin' || Logic.isAdminRole(socket.role)) {
-                        currentRole = requestedRole;
+
+            if (store) {
+                const existingLegacy = store.staffTokens && store.staffTokens[safeUsername];
+                const existingRecord = store.staffDevices && store.staffDevices[safeUsername];
+                if (!activeUsers[key] && (existingRecord || existingLegacy)) {
+                    currentRole = Logic.normalizeRole((existingRecord && existingRecord.role) || (existingLegacy && existingLegacy.role), socketNormalizedRole);
+                    if (!hasExplicitIsNative) {
+                        const existingDev = existingRecord && existingRecord.devices && existingRecord.devices[deviceKey];
+                        currentIsNative = existingDev ? Boolean(existingDev.isNative) : Boolean(existingLegacy && existingLegacy.isNative);
                     }
                 }
-                storesData[socket.store].staffTokens[safeUsername] = {
+            }
+
+            if (isObj && data.role) {
+                const requestedRole = Logic.normalizeRole(data.role, currentRole);
+                // Αποτροπή κλιμάκωσης ρόλου σε admin από non-admin socket
+                if (requestedRole !== 'admin' || Logic.isAdminRole(socket.role)) {
+                    currentRole = requestedRole;
+                }
+            }
+
+            if (currentRole === 'customer') {
+                if (activeUsers[key]) {
+                    activeUsers[key].fcmToken = tokenValue;
+                }
+                return;
+            }
+
+            // 1. Καθολική μοναδικότητα fcmToken πριν την αποθήκευση
+            Logic.enforceGlobalTokenUniqueness({
+                token: tokenValue,
+                storeName: socket.store,
+                username: safeUsername,
+                deviceKey,
+                role: currentRole,
+                storesData,
+                activeUsers,
+                db,
+                admin,
+                io
+            });
+
+            // 2. Ενημέρωση activeUsers session (με promotion από προσωρινό legacy key αν χρειαστεί)
+            const now = Date.now();
+            if (activeUsers[key]) {
+                if (isSelfSocket) {
+                    const prevSess = (activeUsers[key].sessions && socket.deviceKey) ? activeUsers[key].sessions[socket.deviceKey] : null;
+                    Logic.upsertActiveUserSession(activeUsers, {
+                        storeName: socket.store,
+                        username: safeUsername,
+                        role: currentRole,
+                        socket,
+                        deviceKey,
+                        fcmToken: tokenValue,
+                        status: (prevSess && prevSess.status) || activeUsers[key].status || 'online',
+                        isNative: currentIsNative,
+                        isAndroid: currentIsAndroid,
+                        platform: incomingPlatform,
+                        store,
+                        now
+                    });
+                } else {
+                    if (!activeUsers[key].sessions) activeUsers[key].sessions = {};
+                    const targetSess = activeUsers[key].sessions[deviceKey];
+                    if (targetSess) {
+                        targetSess.fcmToken = tokenValue;
+                        targetSess.isNative = Boolean(currentIsNative);
+                    }
+                    activeUsers[key].fcmToken = tokenValue;
+                    Logic.recomputeActiveUserAggregate(activeUsers[key]);
+                }
+            }
+
+            // 3. Persistent dual-write σε staffDevices + staffTokens
+            if (store) {
+                const result = Logic.upsertStaffDevice({
+                    storeName: socket.store,
+                    store,
+                    username: safeUsername,
+                    deviceKey,
                     token: tokenValue,
                     role: currentRole,
-                    isNative: currentIsNative
-                };
-                Logic.saveStoreToFirebase(socket.store, db, storesData);
+                    isNative: Boolean(currentIsNative),
+                    isAndroid: Boolean(currentIsAndroid),
+                    platform: incomingPlatform,
+                    now,
+                    activeUser: activeUsers[key] || null,
+                    db,
+                    admin
+                });
+                if (result.changed) {
+                    Logic.saveStoreToFirebase(socket.store, db, storesData);
+                }
             }
         });
 
@@ -230,28 +445,6 @@ module.exports = function(context) {
             socket.emit('wallet-update', store.wallets || {});
         });
 
-        socket.on('save-expenses', async (data) => {
-          try {
-            const store = getMyStore();
-            if (!store || !data || typeof data !== 'object') return;
-            if (!Logic.isAdminRole(socket.role)) {
-                console.warn(`⛔ [AUTH] Blocked 'save-expenses' from non-admin (${socket.username || socket.id}, role=${socket.role}) for store ${socket.store}`);
-                return;
-            }
-            const { day, monthKey } = Logic.getAthensDateParts();
-            await Logic.ensureMonthStatsLoaded(socket.store, store, monthKey, db, { source: 'save-expenses' });
-            if (!store.stats) store.stats = {};
-            if (!store.stats[monthKey]) store.stats[monthKey] = { orders: 0, turnover: 0, days: {} };
-            if (!store.stats[monthKey].days) store.stats[monthKey].days = {};
-            if (!store.stats[monthKey].days[day]) store.stats[monthKey].days[day] = { orders: 0, turnover: 0 };
-            store.stats[monthKey].days[day].expenses = { text: data.text, total: data.total, wages: data.wages, wagesList: data.wagesList || [] };
-            Logic.dualWriteMonthlyStats(socket.store, monthKey, store.stats[monthKey], db);
-            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-          } catch (e) {
-              console.error("❌ Save Expenses Error:", e);
-          }
-        });
-
         socket.on('get-stats', async () => {
             const store = getMyStore();
             if (!store || !Logic.isAdminRole(socket.role)) {
@@ -275,18 +468,37 @@ module.exports = function(context) {
             }
             const tName = (typeof data === 'object' && data !== null) ? data.target : data;
             const source = (typeof data === 'object' && data !== null) ? data.source : "Admin";
+            const force = Boolean(typeof data === 'object' && data !== null && data.force);
             if (!tName) return;
+
+            const store = getMyStore();
+            const now = Date.now();
             const key = `${socket.store}_${tName}`; 
             let t = activeUsers[key];
+
+            // Έλεγχος Shift Hygiene για manual off_duty (επιτρέπεται override με force: true)
+            if (store && !force) {
+                const dutyState = Logic.evaluateUserDutyState(store, tName, t, now);
+                if (!dutyState.canReceiveDirectAlarm) {
+                    socket.emit('alarm-blocked-off-duty', {
+                        target: tName,
+                        dutyStatus: dutyState.dutyStatus,
+                        dutyReason: dutyState.dutyReason
+                    });
+                    return;
+                }
+            }
             
-            if (!t) {
-                const store = getMyStore();
-                if (store && store.staffTokens && store.staffTokens[tName]) {
-                    const tokenData = store.staffTokens[tName];
+            if (!t && store) {
+                const devRecord = store.staffDevices && store.staffDevices[tName];
+                const tokenData = store.staffTokens && store.staffTokens[tName];
+                if (devRecord || tokenData) {
+                    const resolvedRole = Logic.normalizeRole((devRecord && devRecord.role) || (tokenData && tokenData.role), 'waiter');
                     activeUsers[key] = {
-                        store: socket.store, username: tName, role: Logic.normalizeRole(tokenData.role, 'waiter'), socketId: null,
-                        fcmToken: tokenData.token, status: 'offline', lastSeen: Date.now(),
-                        isRinging: false, isNative: tokenData.isNative
+                        store: socket.store, username: tName, role: resolvedRole, socketId: null,
+                        fcmToken: (tokenData && tokenData.token) || null, status: 'offline', lastSeen: now,
+                        isRinging: false, isNative: Boolean(tokenData && tokenData.isNative),
+                        sessions: {}, deviceLastPushTime: {}
                     };
                     t = activeUsers[key];
                 }
@@ -294,16 +506,48 @@ module.exports = function(context) {
             
             if (t) {
                 t.isRinging = true;
-                t.ringStartTime = Date.now();
+                t.ringStartTime = now;
                 t.alarmReceived = false;
                 t.alarmFailed = false;
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-                if (t.socketId) io.to(t.socketId).emit('ring-bell', { source: source, location: source });
+                t.ringSource = source;
+                t.ringLocation = source;
+                Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                Logic.emitToUserSockets(io, t, 'ring-bell', { source: source, location: source });
             } 
-            const store = getMyStore();
-            if (store && store.staffTokens && store.staffTokens[tName]) {
-                const tokenData = store.staffTokens[tName];
-                Logic.sendPushNotification({ fcmToken: tokenData.token, role: Logic.normalizeRole(tokenData.role, 'waiter'), isNative: tokenData.isNative }, "📞 ΣΕ ΚΑΛΟΥΝ!", `Ο ${source} σε ζητάει!`, { type: "alarm", location: source, targetUser: tName, targetStore: socket.store }, YOUR_DOMAIN, admin, 10);
+            if (store) {
+                const targets = Logic.getPushTargetsForUser(store, socket.store, tName, activeUsers, {
+                    respectDeviceOnline: false,
+                    respectDuty: !force,
+                    isDirectCall: true,
+                    force,
+                    io,
+                    now
+                });
+                if (targets.length > 0 && t) {
+                    t.lastPushTime = now;
+                    if (!t.deviceLastPushTime) t.deviceLastPushTime = {};
+                }
+                targets.forEach((pushTarget) => {
+                    if (pushTarget.session) pushTarget.session.lastPushTime = now;
+                    if (t && pushTarget.deviceKey) t.deviceLastPushTime[pushTarget.deviceKey] = now;
+                    Logic.sendPushNotification(
+                        {
+                            fcmToken: pushTarget.fcmToken,
+                            role: Logic.normalizeRole(pushTarget.role, 'waiter'),
+                            isNative: pushTarget.isNative,
+                            store: socket.store,
+                            username: tName,
+                            deviceKey: pushTarget.deviceKey
+                        },
+                        "📞 ΣΕ ΚΑΛΟΥΝ!",
+                        `Ο ${source} σε ζητάει!`,
+                        { type: "alarm", location: source, targetUser: tName, targetStore: socket.store },
+                        YOUR_DOMAIN,
+                        admin,
+                        10,
+                        { storeName: socket.store, username: tName, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db }
+                    );
+                });
             } 
         });
         
@@ -312,9 +556,14 @@ module.exports = function(context) {
             const key = `${socket.store}_${socket.username}`;
             const t = activeUsers[key];
             if (t) {
-                t.alarmReceived = true;
-                t.alarmFailed = false;
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+                if (t.sessions && socket.deviceKey && t.sessions[socket.deviceKey]) {
+                    t.sessions[socket.deviceKey].alarmReceived = true;
+                }
+                if (!t.alarmReceived || t.alarmFailed) {
+                    t.alarmReceived = true;
+                    t.alarmFailed = false;
+                    Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                }
             }
         });
 
@@ -325,11 +574,11 @@ module.exports = function(context) {
                 u.isRinging = false;
                 u.alarmFailed = false;
                 u.alarmReceived = false;
-                if (u.socketId) {
-                    io.to(u.socketId).emit('stop-bell');
-                }
+                u.ringSource = null;
+                u.ringLocation = null;
+                Logic.emitToUserSockets(io, u, 'stop-bell');
             });
-            Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+            Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
         });
 
         socket.on('alarm-accepted', (data) => {
@@ -342,20 +591,20 @@ module.exports = function(context) {
                 }
             }
             if (!userKey) {
-                for (const [key, user] of Object.entries(activeUsers)) {
-                    if (user.socketId === socket.id) {
-                        userKey = key;
-                        break;
-                    }
-                }
+                const found = Logic.findActiveUserBySocket(activeUsers, socket);
+                if (found) userKey = found.key;
             }
             if (userKey) {
                 const user = activeUsers[userKey];
                 user.isRinging = false;
                 user.alarmFailed = false;
                 user.alarmReceived = false;
+                user.ringSource = null;
+                user.ringLocation = null;
+                // Σταματάει αμέσως τον ήχο και στις υπόλοιπες συσκευές του ίδιου χρήστη
+                Logic.emitToUserSockets(io, user, 'stop-bell', undefined, socket.id);
                 io.to(user.store).emit('staff-accepted-alarm', { username: user.username });
-                Logic.updateStoreClients(user.store, io, storesData, activeUsers, db);
+                Logic.broadcastStaffList(user.store, io, storesData, activeUsers);
             }
         });
         
@@ -370,146 +619,436 @@ module.exports = function(context) {
                 }
             }
             if (!userKey) {
-                for (const [key, user] of Object.entries(activeUsers)) {
-                    if (user.socketId === socket.id) {
-                        userKey = key;
-                        break;
-                    }
-                }
+                const found = Logic.findActiveUserBySocket(activeUsers, socket);
+                if (found) userKey = found.key;
             }
             if (userKey) {
                 const user = activeUsers[userKey];
                 user.isRinging = false;
                 user.alarmFailed = false;
                 user.alarmReceived = false;
+                user.ringSource = null;
+                user.ringLocation = null;
+                Logic.emitToUserSockets(io, user, 'stop-bell', undefined, socket.id);
                 io.to(user.store).emit('staff-coming', { username: user.username }); // Emit the new event
-                Logic.updateStoreClients(user.store, io, storesData, activeUsers, db);
+                Logic.broadcastStaffList(user.store, io, storesData, activeUsers);
             }
         });
 
         socket.on('manual-logout', (data) => { 
             if (!socket.store) return;
-            const requestedTarget = data && data.targetUser ? String(data.targetUser).trim() : null;
+            const isObj = typeof data === 'object' && data !== null;
+            const requestedTarget = isObj && data.targetUser ? String(data.targetUser).trim() : null;
             if (requestedTarget && requestedTarget !== socket.username && !Logic.isAdminRole(socket.role)) {
                 console.warn(`⛔ [AUTH] Blocked remote 'manual-logout' of '${requestedTarget}' by non-admin (${socket.username || socket.id}, role=${socket.role})`);
                 return;
             }
             const tUser = requestedTarget || socket.username;
             if (!tUser) return;
-            const tKey = `${socket.store}_${tUser}`; 
+
+            const isRemoteKick = Boolean(requestedTarget && requestedTarget !== socket.username);
+            const forceAllDevices = isRemoteKick || Boolean(isObj && data.allDevices === true);
+            const tKey = `${socket.store}_${tUser}`;
+            const store = storesData[socket.store];
+
+            // Περίπτωση Α: Self-logout από μία συσκευή ενώ υπάρχουν άλλες ενεργές/καταχωρημένες συσκευές του ίδιου χρήστη
+            if (!forceAllDevices) {
+                const incomingToken = (isObj && typeof data.token === 'string' && data.token.trim()) ? data.token.trim() : null;
+                const targetDeviceKey = Logic.resolveDeviceKey({
+                    deviceId: isObj ? data.deviceId : null,
+                    token: incomingToken,
+                    socket
+                });
+
+                const existingUser = activeUsers[tKey];
+                const persistedDevices = (store && store.staffDevices && store.staffDevices[tUser] && store.staffDevices[tUser].devices)
+                    ? Object.keys(store.staffDevices[tUser].devices)
+                    : [];
+                const activeSessionKeys = (existingUser && existingUser.sessions) ? Object.keys(existingUser.sessions) : [];
+                const otherDeviceKeys = new Set([...persistedDevices, ...activeSessionKeys].filter(k => k !== targetDeviceKey));
+
+                if (otherDeviceKeys.size > 0) {
+                    const deviceBanKey = `${socket.store}_${tUser}::${targetDeviceKey}`;
+                    tempBlacklist.add(deviceBanKey);
+                    setTimeout(() => tempBlacklist.delete(deviceBanKey), 15000);
+
+                    if (existingUser && existingUser.sessions && existingUser.sessions[targetDeviceKey]) {
+                        const sess = existingUser.sessions[targetDeviceKey];
+                        const sids = Array.isArray(sess.socketIds) ? [...sess.socketIds] : (sess.socketId ? [sess.socketId] : []);
+                        sids.forEach((sid) => {
+                            io.to(sid).emit('force-logout');
+                            const ts = io.sockets.sockets.get(sid);
+                            if (ts) setTimeout(() => ts.disconnect(true), 1000);
+                        });
+                        delete existingUser.sessions[targetDeviceKey];
+                        if (Object.keys(existingUser.sessions).length === 0) {
+                            delete activeUsers[tKey];
+                        } else {
+                            Logic.recomputeActiveUserAggregate(existingUser);
+                        }
+                    }
+
+                    if (store) {
+                        Logic.removeStaffDevice({
+                            storeName: socket.store,
+                            store,
+                            username: tUser,
+                            deviceKey: targetDeviceKey,
+                            token: incomingToken,
+                            db,
+                            admin
+                        });
+                        Logic.saveStoreToFirebase(socket.store, db, storesData);
+                    }
+                    Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db, { staffOnly: true, persist: false });
+                    console.log(`🚪 [MULTI-DEVICE LOGOUT] Logged out single device=${targetDeviceKey} for user=${tUser} (${otherDeviceKeys.size} other device(s) kept active)`);
+                    return;
+                }
+            }
+
+            // Περίπτωση Β: Remote kick από Admin ή self-logout της τελευταίας συσκευής (100% υφιστάμενη συμπεριφορά + καθαρισμός όλων των συσκευών)
             const banKey = `${socket.store}_${tUser}`;
             tempBlacklist.add(banKey);
             setTimeout(() => tempBlacklist.delete(banKey), 15000);
             
             if (activeUsers[tKey]) {
-                if (activeUsers[tKey].socketId) {
-                    io.to(activeUsers[tKey].socketId).emit('force-logout');
-                    const targetSocket = io.sockets.sockets.get(activeUsers[tKey].socketId);
+                const sids = Logic.getUserConnectedSocketIds(activeUsers[tKey]);
+                sids.forEach((sid) => {
+                    io.to(sid).emit('force-logout');
+                    const targetSocket = io.sockets.sockets.get(sid);
                     if (targetSocket) {
                         setTimeout(() => targetSocket.disconnect(true), 1000);
                     }
-                }
+                });
                 delete activeUsers[tKey];
             }
-            if (storesData[socket.store] && storesData[socket.store].staffTokens) { 
-                const tokenData = storesData[socket.store].staffTokens[tUser];
-                if (tokenData && tokenData.token) {
-                    Logic.sendPushNotification( { fcmToken: tokenData.token, role: Logic.normalizeRole(tokenData.role, 'waiter'), isNative: tokenData.isNative }, "LOGOUT", "Αποσύνδεση από διαχειριστή", { type: "logout" }, YOUR_DOMAIN, admin );
+            if (store) {
+                // Συλλογή όλων των tokens από staffDevices + staffTokens για αποστολή logout push & global release
+                const logoutTargets = Logic.getPushTargetsForUser(store, socket.store, tUser, null, {
+                    respectDeviceOnline: false,
+                    respectDuty: false
+                });
+                logoutTargets.forEach((lt) => {
+                    if (lt.fcmToken) {
+                        Logic.sendPushNotification(
+                            { fcmToken: lt.fcmToken, role: Logic.normalizeRole(lt.role, 'waiter'), isNative: lt.isNative },
+                            "LOGOUT",
+                            "Αποσύνδεση από διαχειριστή",
+                            { type: "logout" },
+                            YOUR_DOMAIN,
+                            admin
+                        );
+                        Logic.releaseGlobalTokenOwnership(lt.fcmToken, socket.store, tUser, db);
+                    }
+                });
+
+                if (store.staffDevices && store.staffDevices[tUser]) {
+                    delete store.staffDevices[tUser];
+                    if (db) {
+                        Logic.deleteStoreStaffDevicesUserFromFirestore(socket.store, tUser, db, admin);
+                    }
                 }
-                delete storesData[socket.store].staffTokens[tUser];
-                if (db) {
-                    db.collection('stores').doc(socket.store).update({ [`staffTokens.${tUser}`]: admin.firestore.FieldValue.delete() }).catch(e => console.log("Firestore delete error (ignored):", e.message));
+                if (store.staffTokens && store.staffTokens[tUser]) { 
+                    delete store.staffTokens[tUser];
+                    if (db) {
+                        Logic.deleteStoreStaffTokenFromFirestore(socket.store, tUser, db, admin);
+                    }
                 }
                 Logic.saveStoreToFirebase(socket.store, db, storesData); 
             }
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
         });
         
-        socket.on('client-closing', () => {
+        socket.on('client-closing', (data) => {
             if (!socket.store || !socket.username) return;
             const key = `${socket.store}_${socket.username}`;
-            if (activeUsers[key]) {
+            const user = activeUsers[key];
+            if (user) {
                 console.log(`[🚪 TAB CLOSED] Ο ${socket.username} έκλεισε την καρτέλα.`);
-                activeUsers[key].status = 'offline';
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+                const devKey = (data && typeof data === 'object' && data.deviceId)
+                    ? Logic.resolveDeviceKey({ deviceId: data.deviceId, socket })
+                    : socket.deviceKey;
+                if (user.sessions && devKey && user.sessions[devKey]) {
+                    const sess = user.sessions[devKey];
+                    if (Array.isArray(sess.socketIds)) {
+                        sess.socketIds = sess.socketIds.filter(id => id !== socket.id);
+                    }
+                    if (!sess.socketIds || sess.socketIds.length === 0) {
+                        sess.socketId = null;
+                        sess.status = 'offline';
+                    }
+                    Logic.recomputeActiveUserAggregate(user);
+                } else {
+                    user.status = 'offline';
+                }
+                if (Logic.isStaffRole(user.role)) {
+                    Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                }
             }
         });
 
         socket.on('disconnect', () => { 
-            let user = null;
-            const key = `${socket.store}_${socket.username}`;
-            if (activeUsers[key] && activeUsers[key].socketId === socket.id) {
-                user = activeUsers[key];
-            } else {
-                for (const k in activeUsers) {
-                    if (activeUsers[k].socketId === socket.id) {
-                        user = activeUsers[k];
-                        break;
-                    }
+            const found = Logic.findActiveUserBySocket(activeUsers, socket);
+            if (!found || !found.user) return;
+            const { user, deviceKey } = found;
+            const prevStatus = user.status;
+
+            if (user.sessions && deviceKey && user.sessions[deviceKey]) {
+                const sess = user.sessions[deviceKey];
+                const prevSessStatus = sess.status;
+                if (Array.isArray(sess.socketIds)) {
+                    sess.socketIds = sess.socketIds.filter(id => id !== socket.id);
                 }
-            }
-            if (user) {
-                const prevStatus = user.status;
+                if (!sess.socketIds || sess.socketIds.length === 0) {
+                    sess.socketId = null;
+                    if (sess.status !== 'offline') {
+                        sess.status = 'sleeping';
+                    }
+                } else {
+                    sess.socketId = sess.socketIds[sess.socketIds.length - 1];
+                }
+                Logic.recomputeActiveUserAggregate(user);
+                console.log(`[🔌 DISCONNECT] Ο ${user.username} (Device: ${deviceKey}) αποσυνδέθηκε! DeviceStatus: ${prevSessStatus} -> ${sess.status} | Aggregate: ${prevStatus} -> ${user.status}`);
+            } else {
                 // Αν έκλεισε σκόπιμα την καρτέλα, είναι ήδη offline. Αλλιώς, μπαίνει σε Αναμονή (Purple).
                 if (user.status !== 'offline') {
                     user.status = 'sleeping';
                 }
                 console.log(`[🔌 DISCONNECT] Ο ${user.username} αποσυνδέθηκε! Status: ${prevStatus} -> ${user.status}`);
-                Logic.updateStoreClients(user.store, io, storesData, activeUsers, db);
-            } 
+            }
+
+            if (user.status !== prevStatus && Logic.isStaffRole(user.role)) {
+                Logic.broadcastStaffList(user.store, io, storesData, activeUsers);
+            }
         });
 
         socket.on('heartbeat', (data) => {
             if (!socket.store || !socket.username) return;
             const key = `${socket.store}_${socket.username}`; 
-            
-            // Αν το client στέλνει την κατάστασή του (online/background), την παίρνουμε. Αλλιώς υποθέτουμε online.
-            const clientStatus = (data && data.status) ? data.status : 'online';
+            const now = Date.now();
+            const isObj = Boolean(data && typeof data === 'object');
+            const hasExplicitStatus = Boolean(isObj && typeof data.status === 'string' && data.status);
+            const isCustomer = Logic.normalizeRole(socket.role, 'waiter') === 'customer';
+            const store = storesData[socket.store];
+            const deviceKey = !isCustomer
+                ? Logic.resolveDeviceKey({ deviceId: isObj ? data.deviceId : null, socket })
+                : `cust:${socket.id}`;
+            if (!isCustomer) socket.deviceKey = deviceKey;
 
             if (!activeUsers[key]) {
                 // BUG FIX: Ο server ξέχασε τον χρήστη αλλά το κινητό στέλνει ακόμα heartbeat!
-                console.log(`[⚠️ GHOST RECOVERY] Ο ${socket.username} έστελνε heartbeat αλλά έλειπε από τη μνήμη! Επαναφορά σε: ${clientStatus.toUpperCase()}`);
-                activeUsers[key] = {
-                    store: socket.store, username: socket.username, role: Logic.normalizeRole(socket.role, 'waiter'), socketId: socket.id,
-                    fcmToken: (storesData[socket.store]?.staffTokens?.[socket.username]?.token) || null,
-                    status: clientStatus, lastSeen: Date.now(),
-                    isRinging: false, isNative: false 
-                };
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+                const recoveredStatus = hasExplicitStatus ? data.status : 'online';
+                const recoveredRole = Logic.normalizeRole(socket.role, 'waiter');
+                const persistedDev = (!isCustomer && store?.staffDevices?.[socket.username]?.devices?.[deviceKey]) || null;
+                const staffTokenEntry = (!isCustomer && store?.staffTokens?.[socket.username]) || null;
+                console.log(`[⚠️ GHOST RECOVERY] Ο ${socket.username} έστελνε heartbeat αλλά έλειπε από τη μνήμη! Επαναφορά σε: ${recoveredStatus.toUpperCase()}`);
+                if (isCustomer) {
+                    activeUsers[key] = {
+                        store: socket.store, username: socket.username, role: recoveredRole, socketId: socket.id,
+                        fcmToken: null, status: recoveredStatus, lastSeen: now,
+                        isRinging: false, isNative: false
+                    };
+                } else {
+                    const recoveredUser = Logic.upsertActiveUserSession(activeUsers, {
+                        storeName: socket.store,
+                        username: socket.username,
+                        role: recoveredRole,
+                        socket,
+                        deviceKey,
+                        fcmToken: persistedDev?.token || staffTokenEntry?.token || null,
+                        status: recoveredStatus,
+                        isNative: Boolean(persistedDev?.isNative ?? staffTokenEntry?.isNative),
+                        isAndroid: Boolean(persistedDev?.isAndroid ?? persistedDev?.isNative ?? staffTokenEntry?.isNative),
+                        platform: persistedDev?.platform || 'unknown',
+                        store,
+                        now
+                    });
+                    if (store && recoveredStatus === 'online' && store.staffDevices?.[socket.username]?.dutyStatus === 'off_duty' && store.staffDevices[socket.username].dutyReason !== 'manual') {
+                        Logic.setUserDutyStatus({
+                            storeName: socket.store,
+                            store,
+                            username: socket.username,
+                            status: 'on_duty',
+                            reason: null,
+                            activeUsers,
+                            db,
+                            io,
+                            storesData,
+                            now
+                        });
+                    }
+                    if (Logic.isStaffRole(recoveredUser.role)) {
+                        Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                    }
+                }
                 return;
             }
             
-            // ✅ FIX: Ενημέρωση του Socket ID σε περίπτωση Zombie Socket
-            if (activeUsers[key].socketId !== socket.id) {
-                activeUsers[key].socketId = socket.id;
+            const user = activeUsers[key];
+            const prevAggregateStatus = user.status;
+
+            if (!isCustomer) {
+                if (!user.sessions) user.sessions = {};
+                let sess = user.sessions[deviceKey];
+                const currentSessStatus = sess ? sess.status : user.status;
+                const clientStatus = hasExplicitStatus
+                    ? data.status
+                    : (currentSessStatus === 'background' ? 'background' : 'online');
+
+                if (!sess) {
+                    const persistedDev = store?.staffDevices?.[socket.username]?.devices?.[deviceKey] || null;
+                    Logic.upsertActiveUserSession(activeUsers, {
+                        storeName: socket.store,
+                        username: socket.username,
+                        role: user.role,
+                        socket,
+                        deviceKey,
+                        fcmToken: persistedDev?.token || null,
+                        status: clientStatus,
+                        isNative: Boolean(persistedDev?.isNative),
+                        isAndroid: Boolean(persistedDev?.isAndroid),
+                        platform: persistedDev?.platform || 'unknown',
+                        store,
+                        now
+                    });
+                    sess = user.sessions[deviceKey];
+                } else {
+                    if (!Array.isArray(sess.socketIds)) sess.socketIds = [];
+                    if (!sess.socketIds.includes(socket.id)) sess.socketIds.push(socket.id);
+                    sess.socketId = socket.id;
+                    sess.lastSeen = now;
+                    if (currentSessStatus === 'offline' || currentSessStatus === 'sleeping') {
+                        console.log(`[🟢 ΕΠΑΝΑΦΟΡΑ] Ο ${socket.username} (Device: ${deviceKey}) επανήλθε μέσω Heartbeat σε: ${clientStatus.toUpperCase()}`);
+                    }
+                    sess.status = clientStatus;
+                    Logic.recomputeActiveUserAggregate(user);
+                }
+
+                // Ενημέρωση lastSeenAt στο persisted device (in-memory, χωρίς περιττό Firestore write κάθε 3s)
+                if (store?.staffDevices?.[socket.username]?.devices?.[deviceKey]) {
+                    store.staffDevices[socket.username].devices[deviceKey].lastSeenAt = now;
+                }
+
+                // Auto-resume από αυτόματο off_duty όταν επανέρχεται online
+                if (
+                    store &&
+                    clientStatus === 'online' &&
+                    store.staffDevices?.[socket.username]?.dutyStatus === 'off_duty' &&
+                    store.staffDevices[socket.username].dutyReason !== 'manual'
+                ) {
+                    Logic.setUserDutyStatus({
+                        storeName: socket.store,
+                        store,
+                        username: socket.username,
+                        status: 'on_duty',
+                        reason: null,
+                        activeUsers,
+                        db,
+                        io,
+                        storesData,
+                        now
+                    });
+                }
+
+                if (user.status !== prevAggregateStatus && Logic.isStaffRole(user.role)) {
+                    Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                }
+            } else {
+                if (user.socketId !== socket.id) {
+                    user.socketId = socket.id;
+                }
+                const currentStatus = user.status;
+                const clientStatus = hasExplicitStatus
+                    ? data.status
+                    : (currentStatus === 'background' ? 'background' : 'online');
+                user.lastSeen = now;
+                if (currentStatus !== clientStatus) {
+                    user.status = clientStatus;
+                }
             }
 
-            activeUsers[key].lastSeen = Date.now(); 
-            if (activeUsers[key].status === 'offline' || activeUsers[key].status === 'sleeping') {
-                console.log(`[🟢 ΕΠΑΝΑΦΟΡΑ] Ο ${socket.username} επανήλθε μέσω Heartbeat σε: ${clientStatus.toUpperCase()}`);
-                activeUsers[key].status = clientStatus;
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-            } else if (activeUsers[key].status !== clientStatus) {
-                activeUsers[key].status = clientStatus;
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-            }
-
-            // ✅ NEW: Smart Heartbeat - Αν ο χρήστης πρέπει να χτυπάει, του ξαναστέλνουμε το σήμα!
-            if (activeUsers[key].isRinging) {
-                console.log(`[🔔 SMART HEARTBEAT] Ο ${socket.username} χτυπάει ακόμα! Επαναποστολή 'ring-bell'.`);
-                socket.emit('ring-bell', { source: "ΣΥΣΤΗΜΑ", location: "ΕΠΑΝΑΦΟΡΑ" });
+            // ✅ NEW: Smart Heartbeat - Αν ο χρήστης πρέπει να χτυπάει (και είναι on_duty), του ξαναστέλνουμε το σήμα διατηρώντας το αρχικό source/location!
+            if (user.isRinging) {
+                const dutyCheck = (!isCustomer && store) ? Logic.evaluateUserDutyState(store, socket.username, user, now) : { canReceiveBroadcastPush: true };
+                if (dutyCheck.canReceiveBroadcastPush) {
+                    const ringSource = user.ringSource || "ΣΥΣΤΗΜΑ";
+                    const ringLocation = user.ringLocation || "ΕΠΑΝΑΦΟΡΑ";
+                    console.log(`[🔔 SMART HEARTBEAT] Ο ${socket.username} χτυπάει ακόμα! Επαναποστολή 'ring-bell'.`);
+                    socket.emit('ring-bell', { source: ringSource, location: ringLocation });
+                }
             }
         });
         
-        socket.on('set-user-status', (status) => {
+        socket.on('set-user-status', (payload) => {
             if (!socket.store || !socket.username) return;
+            const isObj = typeof payload === 'object' && payload !== null;
+            const status = isObj ? payload.status : payload;
+            if (typeof status !== 'string' || !status) return;
+
             const key = `${socket.store}_${socket.username}`;
-            if (activeUsers[key] && activeUsers[key].status !== status) {
+            const user = activeUsers[key];
+            if (!user) return;
+
+            const now = Date.now();
+            const prevAggregate = user.status;
+            const isCustomer = Logic.normalizeRole(user.role, 'waiter') === 'customer';
+            const devKey = !isCustomer
+                ? Logic.resolveDeviceKey({ deviceId: isObj ? payload.deviceId : null, socket })
+                : null;
+
+            if (!isCustomer && user.sessions && devKey && user.sessions[devKey]) {
+                const sess = user.sessions[devKey];
+                if (sess.status !== status) {
+                    console.log(`[🔄 STATUS CHANGE] Ο ${socket.username} (Device: ${devKey}) άλλαξε κατάσταση σε: ${status.toUpperCase()}`);
+                    sess.status = status;
+                    sess.lastSeen = now;
+                    Logic.recomputeActiveUserAggregate(user);
+                } else {
+                    sess.lastSeen = now;
+                }
+                if (user.status !== prevAggregate && Logic.isStaffRole(user.role)) {
+                    Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                }
+            } else if (user.status !== status) {
                 console.log(`[🔄 STATUS CHANGE] Ο ${socket.username} άλλαξε κατάσταση σε: ${status.toUpperCase()}`);
-                activeUsers[key].status = status;
-                activeUsers[key].lastSeen = Date.now(); // Ανανέωση χρόνου για να μην πέσει σε timeout
-                Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+                user.status = status;
+                user.lastSeen = now; // Ανανέωση χρόνου για να μην πέσει σε timeout
+                if (Logic.isStaffRole(user.role)) {
+                    Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+                }
             }
+        });
+
+        // ✅ Phase 4 (Shift Hygiene): Χειροκίνητη εναλλαγή Εντός / Εκτός Βάρδιας χωρίς logout
+        socket.on('set-duty-status', (data) => {
+            if (!socket.store || !socket.username || !data) return;
+            const store = getMyStore();
+            if (!store || !Logic.isStaffRole(socket.role)) return;
+
+            const isObj = typeof data === 'object' && data !== null;
+            const requestedStatus = isObj ? data.status : data;
+            if (requestedStatus !== 'on_duty' && requestedStatus !== 'off_duty') return;
+
+            const requestedTarget = (isObj && typeof data.targetUser === 'string' && data.targetUser.trim())
+                ? data.targetUser.trim()
+                : socket.username;
+            if (requestedTarget !== socket.username && !Logic.isAdminRole(socket.role)) {
+                console.warn(`⛔ [AUTH] Blocked 'set-duty-status' for '${requestedTarget}' by non-admin (${socket.username})`);
+                return;
+            }
+
+            Logic.setUserDutyStatus({
+                storeName: socket.store,
+                store,
+                username: requestedTarget,
+                status: requestedStatus,
+                reason: requestedStatus === 'off_duty' ? 'manual' : null,
+                activeUsers,
+                db,
+                io,
+                storesData
+            });
+            console.log(`🌙 [SHIFT HYGIENE] User '${requestedTarget}' in store='${socket.store}' set to '${requestedStatus}' (by ${socket.username})`);
         });
     });
 };

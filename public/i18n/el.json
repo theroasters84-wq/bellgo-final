@@ -85,13 +85,6 @@
     "how_to_save": "Πώς θέλετε να αποθηκευτεί;",
     "today_only": "📅 ΣΗΜΕΡΑ ΜΟΝΟ",
     "permanently": "♾️ ΜΟΝΙΜΑ",
-    "daily_expenses": "💸 ΕΞΟΔΑ ΗΜΕΡΑΣ",
-    "fixed_expenses": "ΠΑΓΙΑ ΕΞΟΔΑ (Αυτόματος Υπολογισμός)",
-    "name_ex_rent": "Όνομα (π.χ. Ενοίκιο)",
-    "quick_add_presets": "ΓΡΗΓΟΡΗ ΠΡΟΣΘΗΚΗ (Presets)",
-    "name_ex_bread": "Όνομα (π.χ. Ψωμί)",
-    "price_optional": "€ (Optional)",
-    "expenses_placeholder": "Γράψτε έξοδα (π.χ. Ψωμί . 2,50)...",
     "dashboard": "📊 DASHBOARD",
     "loading": "Φόρτωση...",
     "card_payment": "💳 ΠΛΗΡΩΜΗ ΜΕ ΚΑΡΤΑ",
@@ -113,5 +106,12 @@
     "total": "ΣΥΝΟΛΟ",
     "status_ready": "Έτοιμο",
     "status_cooking": "Ετοιμάζεται",
-    "note_prefix": "Σημείωση"
+    "note_prefix": "Σημείωση",
+    "off_duty": "Εκτός Βάρδιας",
+    "on_duty": "Εντός Βάρδιας",
+    "end_shift": "ΕΚΤΟΣ ΒΑΡΔΙΑΣ (ΣΙΓΑΣΗ)",
+    "resume_shift": "Επιστροφή στη Βάρδια",
+    "shift_hygiene": "🌙 ΥΓΙΕΙΝΗ ΒΑΡΔΙΑΣ (Αυτόματη Λήξη)",
+    "off_duty_banner": "Εκτός Βάρδιας (Ειδοποιήσεις σε παύση)",
+    "call_off_duty_confirm": "Ο/Η {username} είναι Εκτός Βάρδιας (Σίγαση).\nΘέλετε να στείλετε κλήση παρόλα αυτά;"
 }

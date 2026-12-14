@@ -7,7 +7,7 @@ document.addEventListener('change', (e) => {
         document.querySelectorAll(`[id="${e.target.id}"]`).forEach(el => el.checked = e.target.checked);
         
         // ✅ FORCED AUTO-SAVE: Διασφαλίζουμε ότι οι κρίσιμοι διακόπτες στέλνουν αμέσως την αλλαγή στον Server
-        const triggers = ['switchWarnOnBackground', 'switchWarnOnBackgroundKitchen', 'switchWarnOnBackgroundDriver', 'switchFakeLockEnabled', 'switchFakeLockKitchen', 'switchFakeLockDriver'];
+        const triggers = ['switchWarnOnBackground', 'switchWarnOnBackgroundKitchen', 'switchWarnOnBackgroundDriver', 'switchFakeLockEnabled', 'switchFakeLockKitchen', 'switchFakeLockDriver', 'switchShiftHygieneEnabled'];
         if (triggers.includes(e.target.id)) {
             setTimeout(() => {
                 if (window.App && window.App.autoSaveSettings) window.App.autoSaveSettings();
@@ -79,6 +79,15 @@ export const Admin = {
 
             const fakeLockVal = safeCheck('switchFakeLockEnabled') ?? safeCheck('switchFakeLockKitchen') ?? safeCheck('switchFakeLockDriver');
             if (fakeLockVal !== undefined) payload.fakeLockEnabled = fakeLockVal;
+
+            const shiftHygieneEnabled = safeCheck('switchShiftHygieneEnabled');
+            if (shiftHygieneEnabled !== undefined) {
+                payload.shiftHygiene = {
+                    ...(app.shiftHygieneSettings || {}),
+                    enabled: shiftHygieneEnabled
+                };
+                app.shiftHygieneSettings = payload.shiftHygiene;
+            }
             
             const rwEnabled = safeCheck('switchRewardEnabled');
             if (rwEnabled !== undefined) {
@@ -191,8 +200,9 @@ export const Admin = {
             if (u.role === 'admin' || u.role === 'customer') return;
 
             const staffDiv = document.createElement('div');
-            // ✅ FIX: Γίνεται γκρι αν είναι offline. Για Android δίνουμε 60'' περιθώριο (για να μην αναβοσβήνει στο background)
-            const isAway = u.status === 'offline' && (!u.isAndroid || u.secondsSinceSeen > 60);
+            const isOffDuty = u.dutyStatus === 'off_duty';
+            // ✅ FIX: Γίνεται γκρι αν είναι offline ή Εκτός Βάρδιας. Για Android δίνουμε 60'' περιθώριο (για να μην αναβοσβήνει στο background)
+            const isAway = isOffDuty || (u.status === 'offline' && (!u.isAndroid || u.secondsSinceSeen > 60));
             
             let roleClass = 'role-waiter';
             let icon = '🧑‍🍳';
@@ -203,7 +213,7 @@ export const Admin = {
 
             staffDiv.className = `staff-folder ${roleClass} ${isAway ? 'ghost' : ''}`;
 
-            let stTxt = u.status === 'offline' ? "Offline" : (isAway ? "Away" : "Idle");
+            let stTxt = isOffDuty ? "🌙 Εκτός Βάρδιας" : (u.status === 'offline' ? "Offline" : (isAway ? "Away" : "Idle"));
             const isComing = app.tempComingState[u.username] && (now - app.tempComingState[u.username] < 15000);
 
             if (u.isRinging) {
@@ -226,9 +236,13 @@ export const Admin = {
             if (isAway) {
                 closeBtn = `<button onclick="event.stopPropagation(); App.removeStaff('${u.username}')" style="position:absolute; top:2px; right:2px; background:#D32F2F; color:white; border:none; border-radius:50%; width:20px; height:20px; font-size:10px; font-weight:bold; cursor:pointer; display:flex; align-items:center; justify-content:center; z-index:10; box-shadow:0 2px 4px rgba(0,0,0,0.5);">✕</button>`;
             }
+            const deviceBadge = (u.deviceCount && u.deviceCount > 1)
+                ? `<span title="${u.deviceCount} συσκευές" style="position:absolute; top:2px; left:4px; font-size:10px; opacity:0.85;">📱×${u.deviceCount}</span>`
+                : '';
             
             staffDiv.style.position = 'relative'; 
             staffDiv.innerHTML = `
+                ${deviceBadge}
                 ${closeBtn}
                 <div class="staff-icon">${icon}</div>
                 <div class="staff-label">${u.username}</div>
@@ -237,7 +251,14 @@ export const Admin = {
             
             staffDiv.onclick = () => {
                 const sourceLabel = app.adminMode === 'kitchen' ? "👨‍🍳" : "💸";
-                window.socket.emit('trigger-alarm', { target: u.username, source: sourceLabel });
+                let forceCall = false;
+                if (isOffDuty && u.dutyReason === 'manual') {
+                    const confirmTpl = (window.App && window.App.t ? window.App.t('call_off_duty_confirm') : null)
+                        || `Ο/Η ${u.username} είναι Εκτός Βάρδιας (Σίγαση).\nΘέλετε να στείλετε κλήση παρόλα αυτά;`;
+                    if (!confirm(confirmTpl.replace('{username}', u.username))) return;
+                    forceCall = true;
+                }
+                window.socket.emit('trigger-alarm', { target: u.username, source: sourceLabel, force: forceCall });
                 staffDiv.querySelector('.staff-status').innerText = 'Ringing';
                 staffDiv.classList.add('ringing');
 
@@ -447,160 +468,6 @@ export const Admin = {
         }
     },
 
-    
-    renderFixedExpenses: () => {
-        const container = document.getElementById('fixedExpensesContainer');
-        container.innerHTML = '';
-        (window.App.fixedExpenses || []).forEach((fixed, idx) => {
-            const btn = document.createElement('div');
-            btn.style.cssText = "background:#fffbeb; color:#b45309; padding:5px 10px; border-radius:15px; font-size:12px; display:flex; align-items:center; gap:5px; border:1px solid #fcd34d;";
-            
-            // Έλεγχος Ασφαλείας Δεδομένων
-            let name = "Άγνωστο";
-            let price = 0;
-            if (typeof fixed === 'object') {
-                name = fixed.name || name;
-                price = Number(fixed.price) || 0;
-            } else if (typeof fixed === 'string') {
-                name = fixed;
-            }
-
-            btn.innerHTML = `<span>${name}: <b>${price.toFixed(2)}€</b></span> <span style="color:#FF5252; font-weight:bold; font-size:10px; cursor:pointer;">✕</span>`;
-            btn.children[1].onclick = (e) => {
-                if(confirm("Διαγραφή πάγιου εξόδου;")) {
-                    window.App.fixedExpenses.splice(idx, 1);
-                    window.socket.emit('save-store-settings', { fixedExpenses: window.App.fixedExpenses });
-                    window.App.renderFixedExpenses();
-                    window.App.calcExpensesTotal();
-                }
-            };
-            container.appendChild(btn);
-        });
-    },
-
-    addFixedExpense: () => {
-        const name = document.getElementById('inpFixedName').value.trim();
-        const price = parseFloat(document.getElementById('inpFixedPrice').value);
-        if(!name || isNaN(price)) return alert("Συμπληρώστε όνομα και τιμή!");
-        
-        if(!window.App.fixedExpenses) window.App.fixedExpenses = [];
-        window.App.fixedExpenses.push({ name, price });
-        
-        window.socket.emit('save-store-settings', { fixedExpenses: window.App.fixedExpenses });
-        document.getElementById('inpFixedName').value = '';
-        document.getElementById('inpFixedPrice').value = '';
-        window.App.renderFixedExpenses();
-        window.App.calcExpensesTotal();
-    },
-
-    renderExpensePresets: () => {
-        const container = document.getElementById('expensePresetsContainer');
-        container.innerHTML = '';
-        (window.App.expensePresets || []).forEach((preset, idx) => {
-            const btn = document.createElement('div');
-            btn.style.cssText = "background:#f9fafb; color:#1f2937; padding:5px 10px; border-radius:15px; font-size:12px; cursor:pointer; display:flex; align-items:center; gap:5px; border:1px solid #e5e7eb; font-weight:500;";
-            let name = preset;
-            let price = null;
-            if(typeof preset === 'object') { name = preset.name; price = preset.price; }
-            btn.innerHTML = `<span>${name}${price ? ` (${price}€)` : ''}</span> <span style="color:#FF5252; font-weight:bold; font-size:10px;">✕</span>`;
-            btn.onclick = (e) => {
-                const txt = document.getElementById('txtExpenses');
-                const lineToAdd = price ? `${name} . ${price}` : `${name} . `;
-                txt.value += (txt.value ? '\n' : '') + lineToAdd;
-                window.App.calcExpensesTotal();
-            };
-            btn.children[1].onclick = (e) => {
-                e.stopPropagation();
-                if(confirm("Διαγραφή παγίου;")) {
-                    window.App.expensePresets.splice(idx, 1);
-                    window.socket.emit('save-store-settings', { expensePresets: window.App.expensePresets });
-                    window.App.renderExpensePresets();
-                }
-            };
-            container.appendChild(btn);
-        });
-    },
-    
-    addExpensePreset: () => {
-        const val = document.getElementById('inpNewPreset').value.trim();
-        const price = parseFloat(document.getElementById('inpNewPresetPrice').value);
-        if(!val) return;
-        if(!window.App.expensePresets) window.App.expensePresets = [];
-        if(!isNaN(price) && price > 0) { window.App.expensePresets.push({ name: val, price: price }); } 
-        else { window.App.expensePresets.push(val); }
-        window.socket.emit('save-store-settings', { expensePresets: window.App.expensePresets });
-        document.getElementById('inpNewPreset').value = '';
-        document.getElementById('inpNewPresetPrice').value = '';
-        window.App.renderExpensePresets();
-    },
-    
-    renderWages: () => {
-        const container = document.getElementById('wagesContainer');
-        container.innerHTML = '';
-        let total = 0;
-        (window.App.dailyWagesList || []).forEach((w, idx) => {
-            total += w.price;
-            const row = document.createElement('div');
-            row.style.cssText = "display:flex; justify-content:space-between; color:#ddd; font-size:14px; border-bottom:1px solid #444; padding-bottom:3px;";
-            row.innerHTML = `<span>${w.name}</span> <span>${w.price.toFixed(2)}€ <span style="color:red; cursor:pointer; margin-left:10px; font-weight:bold;" onclick="App.removeWage(${idx})">✕</span></span>`;
-            container.appendChild(row);
-        });
-        document.getElementById('lblWagesTotal').innerText = total.toFixed(2) + '€';
-        window.App.calcExpensesTotal();
-    },
-    
-    addWage: () => {
-        const name = document.getElementById('inpWageName').value.trim();
-        const price = parseFloat(document.getElementById('inpWagePrice').value);
-        if(!name || isNaN(price)) return alert("Συμπληρώστε όνομα και τιμή!");
-        if(!window.App.dailyWagesList) window.App.dailyWagesList = [];
-        window.App.dailyWagesList.push({ name, price });
-        document.getElementById('inpWageName').value = '';
-        document.getElementById('inpWagePrice').value = '';
-        window.App.renderWages();
-    },
-    
-    removeWage: (idx) => {
-        if(confirm("Διαγραφή;")) {
-            window.App.dailyWagesList.splice(idx, 1);
-            window.App.renderWages();
-        }
-    },
-    
-    calcExpensesTotal: () => {
-        let total = 0;
-        if(window.App.fixedExpenses) { window.App.fixedExpenses.forEach(f => total += (f.price || 0)); }
-        let wages = 0;
-        if(window.App.dailyWagesList) { window.App.dailyWagesList.forEach(w => wages += w.price); }
-        total += wages;
-        const txt = document.getElementById('txtExpenses').value;
-        txt.split('\n').forEach(line => {
-            const match = line.match(/[\d,.]+$/);
-            if(match) {
-                let numStr = match[0];
-                if (numStr.startsWith('.') || numStr.startsWith(',')) {
-                    if (numStr.slice(1).match(/[.,]/)) { numStr = numStr.substring(1); }
-                    else if (match.index > 0 && line[match.index - 1].trim() !== '') { numStr = numStr.substring(1); }
-                }
-                numStr = numStr.replace(/,/g, '.');
-                const val = parseFloat(numStr);
-                if(!isNaN(val)) total += val;
-            }
-        });
-        document.getElementById('expensesTotal').innerText = total.toFixed(2) + '€';
-        return total;
-    },
-    
-    saveExpenses: () => {
-        const total = window.App.calcExpensesTotal();
-        const text = document.getElementById('txtExpenses').value;
-        let wages = 0;
-        if(window.App.dailyWagesList) { window.App.dailyWagesList.forEach(w => wages += w.price); }
-        window.socket.emit('save-expenses', { text: text, total: total, wages: wages, wagesList: window.App.dailyWagesList || [] });
-        document.getElementById('expensesModal').style.display = 'none';
-        alert("Αποθηκεύτηκε!");
-    },
-
     // --- TABLE QR ---
     generateTableQrs: () => {
         const input = document.getElementById('inpTableNumbers').value.trim();
@@ -648,7 +515,8 @@ export const Admin = {
 
     // --- SYSTEM ---
     logout: () => { 
-        if(window.socket) window.socket.emit('manual-logout'); 
+        const deviceId = (window.PushNotifications && window.PushNotifications.getDeviceId) ? window.PushNotifications.getDeviceId() : localStorage.getItem('bellgo_device_id');
+        if(window.socket) window.socket.emit('manual-logout', { deviceId, token: localStorage.getItem('fcm_token') || null }); 
         setTimeout(() => {
             localStorage.removeItem('bellgo_session'); 
             window.location.replace("login.html"); 
@@ -657,5 +525,10 @@ export const Admin = {
     
     
     forceReconnect: () => { window.socket.disconnect(); setTimeout(()=>window.socket.connect(), 500); },
-    startHeartbeat: () => setInterval(() => { if (window.socket && window.socket.connected) window.socket.emit('heartbeat'); }, 3000)
+    startHeartbeat: () => setInterval(() => {
+        if (window.socket && window.socket.connected) {
+            const deviceId = (window.PushNotifications && window.PushNotifications.getDeviceId) ? window.PushNotifications.getDeviceId() : localStorage.getItem('bellgo_device_id');
+            window.socket.emit('heartbeat', { status: document.hidden ? 'background' : 'online', deviceId });
+        }
+    }, 3000)
 };

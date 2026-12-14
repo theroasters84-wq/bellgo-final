@@ -1,3 +1,5 @@
+import { PushNotifications } from './shared-utils.js';
+
 export function initSockets(App, ctx) {
     if (!window.socket) {
         const forceLive = localStorage.getItem('use_live_backend') === 'true';
@@ -16,9 +18,10 @@ export function initSockets(App, ctx) {
             storeName: ctx.TARGET_STORE, 
             username: mySocketUsername, 
             role: 'customer', 
-            token: localStorage.getItem('fcm_token'), // 👈 Token here
+            token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), // 👈 Token here
             isNative: false 
         });
+        PushNotifications.flushPendingToken(socket);
 
         // ✅ NEW: Έλεγχος αν το τραπέζι είναι ήδη ανοιχτό
         if (ctx.isDineIn) {
@@ -181,13 +184,6 @@ export function initSockets(App, ctx) {
         if (order) {
             // ✅ NEW: Play Alert on Ready (Όταν ο Admin πατήσει ΕΤΟΙΜΟ)
             if (order.status !== 'ready' && data.status === 'ready') {
-                // ✅ FIX: Stop Silent KeepAlive Audio
-                if (window.bellgoKeepAlive) {
-                    window.bellgoKeepAlive.pause();
-                    window.bellgoKeepAlive = null;
-                    console.log("🛑 KeepAlive Stopped (Order Ready)");
-                }
-
                 // ✅ FIX: Alarm ONLY for Pickup (Not for Dine-In/Table)
                 if (order.text && order.text.includes('[PICKUP')) {
                     if (window.pickupAudio) {
@@ -307,7 +303,8 @@ export function initSockets(App, ctx) {
             storeName: ctx.TARGET_STORE, 
             username: mySocketUsername, 
             role: 'customer', 
-            token: localStorage.getItem('fcm_token'),
+            token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'),
         });
+        PushNotifications.flushPendingToken(socket);
     }
 }

@@ -1,5 +1,6 @@
 import { DEFAULT_CATEGORIES } from './menu-presets.js';
 import { Sundromes } from './sundromes.js';
+import { PushNotifications, ShiftDuty } from './shared-utils.js';
 
 export function initKitchenSockets(App, userData) {
     if (!window.socket) {
@@ -15,18 +16,23 @@ export function initKitchenSockets(App, userData) {
 
     socket.on('connect', () => {
         document.getElementById('connDot').style.background = '#00E676';
+        const devMeta = PushNotifications.getDeviceMeta();
         // ✅ NEW: Send Status Immediately on Connect
-        socket.emit('set-user-status', document.hidden ? 'background' : 'online');
+        socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
         const isNative = !!window.Capacitor;
         socket.emit('join-store', { 
             storeName: userData.store, 
             username: userData.name, 
             role: userData.role, 
-            token: localStorage.getItem('fcm_token'), 
+            token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), 
+            deviceId: devMeta.deviceId,
+            platform: devMeta.platform,
             isNative: !!window.Capacitor,
+            isAndroid: devMeta.isAndroid,
             status: document.hidden ? 'background' : 'online'
         });
+        PushNotifications.flushPendingToken(socket);
 
         // ✅ NEW: Handle SoftPOS Completion
         if (App.pendingSoftPosCompletion) {
@@ -55,7 +61,9 @@ export function initKitchenSockets(App, userData) {
 
     // ✅ FIX: Αν είναι ήδη συνδεδεμένο, κάνε trigger το join χειροκίνητα
     if(socket.connected) {
-        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: localStorage.getItem('fcm_token'), isNative: !!window.Capacitor, status: document.hidden ? 'background' : 'online' });
+        const devMeta = PushNotifications.getDeviceMeta();
+        socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: !!window.Capacitor, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+        PushNotifications.flushPendingToken(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
 
@@ -140,8 +148,6 @@ export function initKitchenSockets(App, userData) {
                 const sw = document.getElementById('switchAutoClosePrint');
                 if(sw) sw.checked = App.autoClosePrint;
             }
-            if(settings.expensePresets) App.expensePresets = settings.expensePresets;
-            if(settings.fixedExpenses) App.fixedExpenses = settings.fixedExpenses; // ✅ Load Fixed Expenses
             if(settings.staffWhitelist) App.staffWhitelist = settings.staffWhitelist;
             if(settings.whitelistEnabled !== undefined) App.whitelistEnabled = settings.whitelistEnabled;
             
@@ -221,6 +227,10 @@ export function initKitchenSockets(App, userData) {
     socket.on('staff-list-update', (list) => {
         App.lastStaffList = list; 
         App.renderStaffList(list);
+    });
+
+    socket.on('duty-status-update', (data) => {
+        ShiftDuty.applyServerState(data);
     });
     
     socket.on('staff-accepted-alarm', (data) => {

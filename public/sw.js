@@ -1,24 +1,25 @@
 /* -----------------------------------------------------------
-   1. IMPORTS
+   1. IMPORTS (Firebase v10.7.1 Compat — aligned with Frontend SDK)
 ----------------------------------------------------------- */
-importScripts('https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js');
-importScripts('https://www.gstatic.com/firebasejs/8.10.1/firebase-messaging.js');
-
-let notificationInterval;
+importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js');
+importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js');
 
 /* -----------------------------------------------------------
-   2. CONFIGURATION & CACHE (V0.8)
+   2. CONFIGURATION & CACHE (V1.2)
 ----------------------------------------------------------- */
-const CACHE_NAME = 'bellgo-v0.8';
+const CACHE_NAME = 'bellgo-v1.2';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
-  '/login.html',
+  '/manage/login.html',
+  '/manage/premium.html',
+  '/manage/kitchen.html',
+  '/staff/app',
+  '/staff/driver',
   '/order.html',
-  '/premium.html',
-  '/stafpremium.html',
-  '/dianomeas.html',
-  '/kitchen.html',
+  '/shared-utils.js',
+  '/socket-client.js',
+  '/premium-sockets.js',
+  '/premium-orders.js',
+  '/keepalive.js',
   '/dianomeas.js',
   '/kitchen.js',
   '/driver-sockets.js',
@@ -33,132 +34,231 @@ const ASSETS_TO_CACHE = [
   '/shop.png',
   '/staff.png',
   '/alert.mp3',
-  '/silence.mp3',
-  '/tone19hz.wav',
-  'https://js.stripe.com/v3/',
-  'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'
+  '/silence.mp3'
 ];
 
 /* -----------------------------------------------------------
    3. FIREBASE INITIALIZATION
 ----------------------------------------------------------- */
-firebase.initializeApp({
-  apiKey: "AIzaSyBDOAlwLn4P5PMlwkg_Hms6-4f9fEcBKn8",
-  projectId: "bellgo-5dbe5",
-  messagingSenderId: "799314495253",
-  appId: "1:799314495253:web:baf6852f2a065c3a2e8b1c",
-  storageBucket: "bellgo-5dbe5.firebasestorage.app",
-});
+if (!firebase.apps.length) {
+  firebase.initializeApp({
+    apiKey: "AIzaSyBDOAlwLn4P5PMlwkg_Hms6-4f9fEcBKn8",
+    projectId: "bellgo-5dbe5",
+    messagingSenderId: "799314495253",
+    appId: "1:799314495253:web:baf6852f2a065c3a2e8b1c",
+    storageBucket: "bellgo-5dbe5.firebasestorage.app"
+  });
+}
 
 const messaging = firebase.messaging();
 
 /* -----------------------------------------------------------
-   4. BACKGROUND HANDLER (Push Notifications)
+   4. BACKGROUND HANDLER (Push Notifications — iOS PWA Safe)
 ----------------------------------------------------------- */
-messaging.setBackgroundMessageHandler(function(payload) {
-    console.log('[sw.js] Received background message ', payload);
+messaging.onBackgroundMessage(function(payload) {
+  console.log('[sw.js] Received background message ', payload);
 
-    if (notificationInterval) {
-        clearInterval(notificationInterval);
-        notificationInterval = null; // Good practice to nullify
+  const data = (payload && payload.data) ? payload.data : {};
+  const notif = (payload && payload.notification) ? payload.notification : {};
+  const title = data.title || notif.title || '🚨 BellGo!';
+  const body = data.body || notif.body || 'Νέα ειδοποίηση';
+  const url = data.url || '/manage/login.html';
+  const type = data.type || 'info';
+  const orderId = (data.orderId && data.orderId !== 'null' && data.orderId !== 'undefined')
+    ? String(data.orderId)
+    : '';
+
+  // ✅ Remote Logout Handling (Promise.all guarantees postMessage + mandatory iOS visible notification)
+  if (type === 'logout') {
+    const logoutUrl = data.url || ((data.role === 'admin' || data.role === 'kitchen') ? '/manage/login.html' : '/staff/login');
+    const notifyClientsPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+      .then((clientsList) => {
+        clientsList.forEach((client) => {
+          try {
+            client.postMessage({ type: 'logout', url: logoutUrl });
+          } catch (e) {}
+        });
+      })
+      .catch(() => {});
+
+    const showLogoutNotifPromise = self.registration.showNotification('BellGo Staff', {
+      body: body || 'Αποσύνδεση από διαχειριστή.',
+      icon: '/admin.png',
+      badge: '/admin.png',
+      tag: 'bellgo-logout',
+      data: { url: logoutUrl, type: 'logout' }
+    });
+
+    return Promise.all([notifyClientsPromise, showLogoutNotifPromise]);
+  }
+
+  const combinedText = (title + ' ' + body).toLowerCase();
+  const isAlarm = type === 'alarm' ||
+                  combinedText.includes('paragelia') ||
+                  combinedText.includes('alarm');
+
+  if (isAlarm) {
+    const showAlarmPromise = self.registration.showNotification(title, {
+      body: body,
+      icon: '/admin.png',
+      badge: '/admin.png',
+      tag: 'bellgo-alarm',
+      renotify: true,
+      requireInteraction: true,
+      vibrate: [1000, 500, 1000, 500, 2000],
+      sound: '/alert.mp3',
+      data: { url: url, type: 'alarm', orderId: orderId },
+      actions: [{ action: 'open', title: '✅ ΑΠΟΔΟΧΗ' }]
+    });
+
+    // ✅ Acknowledge Alarm inside Promise.all so SW stays alive until ACK completes (with safe timeout)
+    let ackPromise = Promise.resolve();
+    if (data.targetStore && data.targetUser) {
+      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      const rawDeviceKey = (data.deviceKey && data.deviceKey !== 'null' && data.deviceKey !== 'undefined')
+        ? String(data.deviceKey).trim()
+        : '';
+      const deviceKeyParam = rawDeviceKey ? `&deviceKey=${encodeURIComponent(rawDeviceKey)}` : '';
+      const ackUrl = `/api/ack-alarm?store=${encodeURIComponent(data.targetStore)}&username=${encodeURIComponent(data.targetUser)}${deviceKeyParam}`;
+      ackPromise = fetch(ackUrl, controller ? { signal: controller.signal } : undefined)
+        .catch(() => {})
+        .finally(() => {
+          if (timeoutId) clearTimeout(timeoutId);
+        });
     }
 
-    const title = payload.data.title || payload.notification?.title || '🚨 BellGo!';
-    const body = payload.data.body || payload.notification?.body || 'Νέα ειδοποίηση';
-    const url = payload.data.url || '/login.html';
-
-    // ✅ NEW: Logout Handling
-    if (payload.data.type === 'logout') {
-        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
-            clients.forEach(client => client.postMessage({ type: 'logout' }));
-        });
-        return self.registration.showNotification('BellGo Staff', {
-            body: 'Αποσύνδεση από διαχειριστή.',
-            icon: '/admin.png',
-            tag: 'logout',
-            data: { url: '/staff/login' }
-        });
-    }
-
-    const isAlarm = (title + ' ' + body).toLowerCase().includes('paragelia') ||
-                    (title + ' ' + body).toLowerCase().includes('alarm') ||
-                    payload.data.type === 'alarm'; // ✅ Ενεργοποίηση Loop και για Staff Calls
-
-    if (isAlarm) {
-        // ✅ Acknowledge Alarm
-        if (payload.data.targetStore && payload.data.targetUser) {
-            fetch(`/api/ack-alarm?store=${encodeURIComponent(payload.data.targetStore)}&username=${encodeURIComponent(payload.data.targetUser)}`).catch(e=>{});
-        }
-
-        const showNotification = () => {
-            return self.registration.showNotification(title, {
-                body: body,
-                icon: '/admin.png',
-                tag: 'bellgo-alarm-loop',
-                renotify: true,
-                requireInteraction: true,
-                vibrate: [1000, 500, 1000, 500, 2000], // ✅ CIVIL PROTECTION STYLE (Long Vibration)
-                sound: '/alert.mp3',
-                data: { url: url, isLooping: true },
-                actions: [ { action: 'open', title: '✅ ΑΠΟΔΟΧΗ' } ]
-            });
-        };
-
-        // Start the loop for subsequent notifications.
-        notificationInterval = setInterval(showNotification, 3000); // ✅ Sync with 3s loop
-
-        // Show the first notification immediately and return its promise.
-        return showNotification();
-    } else {
-        // Normal, non-looping notification
-        return self.registration.showNotification(title, {
-            body: body,
-            icon: '/admin.png',
-            tag: 'bellgo-alarm',
-            renotify: true,
-            requireInteraction: true,
-            vibrate: [500, 200, 500],
-            sound: '/alert.mp3',
-            data: { url: url }
-        });
-    }
+    return Promise.all([showAlarmPromise, ackPromise]);
+  } else {
+    // ✅ Normal / Info Notification (unique stacking tag so info pushes never overwrite alarms or each other)
+    return self.registration.showNotification(title, {
+      body: body,
+      icon: '/admin.png',
+      badge: '/admin.png',
+      tag: 'bellgo-info-' + (orderId || Date.now()),
+      vibrate: [500, 200, 500],
+      sound: '/alert.mp3',
+      data: { url: url, type: type, orderId: orderId }
+    });
+  }
 });
 
 /* -----------------------------------------------------------
-   5. CLICK HANDLER
+   5. CLICK HANDLER (Same-Origin & Deep-Link Aware)
 ----------------------------------------------------------- */
+function getAppPrefix(pathname) {
+  if (pathname.startsWith('/manage/')) return '/manage/';
+  if (pathname.startsWith('/staff/')) return '/staff/';
+  if (pathname.startsWith('/shop/')) return '/shop/';
+  if (pathname.startsWith('/dinein/')) return '/dinein/';
+  return '/';
+}
+
 self.addEventListener('notificationclick', function(event) {
-  // Use the data flag to identify the looping notification
-  if (event.notification.data?.isLooping) {
-    if (notificationInterval) {
-        clearInterval(notificationInterval);
-        notificationInterval = null;
-    }
+  event.notification.close();
+
+  const notifData = (event.notification && event.notification.data) ? event.notification.data : {};
+  const rawUrl = notifData.url || '/manage/login.html';
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl, self.location.origin);
+  } catch (e) {
+    parsedUrl = new URL('/manage/login.html', self.location.origin);
   }
 
-  event.notification.close();
-  const urlToOpen = event.notification.data?.url || '/login.html';
+  const safeUrl = (parsedUrl.origin === self.location.origin)
+    ? parsedUrl
+    : new URL('/manage/login.html', self.location.origin);
+  const safeHref = safeUrl.href;
+  const targetPrefix = getAppPrefix(safeUrl.pathname);
+  const orderId = notifData.orderId || safeUrl.searchParams.get('orderId') || '';
+  const notifType = notifData.type || 'info';
 
   event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientsArr => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientsArr) => {
+      let exactPathClient = null;
+      let sameScopeClient = null;
+
       for (const client of clientsArr) {
-        // ✅ FIX: Πιο χαλαρός έλεγχος URL για να πιάνει και το PWA
-        if ('focus' in client) {
-            return client.focus();
-        }
+        try {
+          const clientUrl = new URL(client.url);
+          if (clientUrl.origin !== self.location.origin) continue;
+          if (clientUrl.pathname === safeUrl.pathname) {
+            exactPathClient = client;
+            break;
+          }
+          if (!sameScopeClient && targetPrefix !== '/' && getAppPrefix(clientUrl.pathname) === targetPrefix) {
+            sameScopeClient = client;
+          }
+        } catch (e) {}
       }
-      if (clients.openWindow) return clients.openWindow(urlToOpen);
+
+      const targetClient = exactPathClient || sameScopeClient;
+      if (targetClient) {
+        let clientUrl = null;
+        try {
+          clientUrl = new URL(targetClient.url);
+        } catch (e) {}
+
+        const needsPathNav = !clientUrl || clientUrl.pathname !== safeUrl.pathname;
+        const hasNewOrderParam = Boolean(
+          orderId && (!clientUrl || clientUrl.searchParams.get('orderId') !== String(orderId))
+        );
+
+        if (needsPathNav || hasNewOrderParam) {
+          if (typeof targetClient.navigate === 'function') {
+            try {
+              const navigated = await targetClient.navigate(safeHref);
+              const activeClient = navigated || targetClient;
+              if ('focus' in activeClient) await activeClient.focus();
+              try {
+                activeClient.postMessage({ type: 'notification-click', url: safeHref, orderId: orderId, notifType: notifType });
+              } catch (e) {}
+              return;
+            } catch (navErr) {
+              console.warn('[sw.js] client.navigate fallback:', navErr);
+            }
+          }
+          if (self.clients.openWindow) {
+            return self.clients.openWindow(safeHref);
+          }
+        }
+
+        if ('focus' in targetClient) {
+          await targetClient.focus();
+        }
+        try {
+          targetClient.postMessage({ type: 'notification-click', url: safeHref, orderId: orderId, notifType: notifType });
+        } catch (e) {}
+        return;
+      }
+
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(safeHref);
+      }
     })
   );
 });
 
 /* -----------------------------------------------------------
-   6. INSTALL & ACTIVATE (Cache Management)
+   6. INSTALL & ACTIVATE (Resilient Cache Management)
 ----------------------------------------------------------- */
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
+    caches.open(CACHE_NAME).then((cache) => {
+      return Promise.allSettled(
+        ASSETS_TO_CACHE.map((assetUrl) =>
+          fetch(assetUrl, { cache: 'reload' })
+            .then((response) => {
+              if (response && response.ok && !response.redirected && response.type === 'basic') {
+                return cache.put(assetUrl, response);
+              }
+            })
+            .catch(() => {})
+        )
+      );
+    })
   );
 });
 
@@ -173,9 +273,8 @@ self.addEventListener('activate', (event) => {
           }
         })
       );
-    })
+    }).then(() => self.clients.claim())
   );
-  return self.clients.claim();
 });
 
 /* -----------------------------------------------------------
@@ -184,9 +283,11 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Παράκαμψη για Websockets, Firebase και Manifests
-  if (url.pathname.includes('socket.io') || 
-      url.pathname.includes('firebase') || 
+  // Παράκαμψη για cross-origin, API calls, Websockets, Firebase και Manifests
+  if (url.origin !== self.location.origin ||
+      url.pathname.startsWith('/api/') ||
+      url.pathname.includes('socket.io') ||
+      url.pathname.includes('firebase') ||
       url.pathname.includes('manifest.json') ||
       event.request.method !== 'GET') {
     return;
@@ -195,8 +296,8 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        // Αν η κλήση είναι επιτυχής
-        if (networkResponse && networkResponse.status === 200) {
+        // Αποθήκευση σε cache μόνο για καθαρές, non-redirected same-origin 200 απαντήσεις
+        if (networkResponse && networkResponse.status === 200 && !networkResponse.redirected && networkResponse.type === 'basic') {
           const responseClone = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseClone);
@@ -205,32 +306,40 @@ self.addEventListener('fetch', (event) => {
         return networkResponse;
       })
       .catch(() => {
-        // OFFLINE LOGIC: 
+        // OFFLINE LOGIC:
         // Αν ο χρήστης ζητάει ένα URL καταστήματος (/shop/name/), του σερβίρουμε το cached order.html
-        if (url.pathname.startsWith('/shop/')) { // ✅ Αφαιρέθηκε το dinein από το offline logic
+        if (url.pathname.startsWith('/shop/')) {
           return caches.match('/order.html', { ignoreSearch: true });
         }
-        // ✅ NEW: Fallback για το Admin App στο /manage/ (χρησιμοποιεί τα αρχεία του root)
+        // Fallback για το Admin App στο /manage/
         if (url.pathname.startsWith('/manage/')) {
-             const relative = url.pathname.replace('/manage', '');
-             return caches.match(relative, { ignoreSearch: true }).then(m => m || caches.match(event.request, { ignoreSearch: true }));
+          const relative = url.pathname.replace('/manage', '');
+          return caches.match(event.request, { ignoreSearch: true })
+            .then(m => m || caches.match(relative, { ignoreSearch: true }));
         }
-        // ✅ NEW: Fallback για το Staff App στο /staff/
+        // Fallback για το Staff App στο /staff/
         if (url.pathname.startsWith('/staff/')) {
-             // Αν ζητάει την εφαρμογή, δίνουμε το cached HTML
-             if (url.pathname.includes('app')) return caches.match('/stafpremium.html', { ignoreSearch: true });
-             if (url.pathname.includes('driver')) return caches.match('/dianomeas.html', { ignoreSearch: true });
-             // ✅ NEW: Fallback για assets του Staff (π.χ. /staff/player.js -> /player.js)
-             const relative = url.pathname.replace('/staff', '');
-             return caches.match(relative, { ignoreSearch: true }).then(m => m || caches.match(event.request, { ignoreSearch: true }));
+          if (url.pathname.includes('app')) {
+            return caches.match('/staff/app', { ignoreSearch: true })
+              .then(m => m || caches.match('/stafpremium.html', { ignoreSearch: true }));
+          }
+          if (url.pathname.includes('driver')) {
+            return caches.match('/staff/driver', { ignoreSearch: true })
+              .then(m => m || caches.match('/dianomeas.html', { ignoreSearch: true }));
+          }
+          const relative = url.pathname.replace('/staff', '');
+          return caches.match(event.request, { ignoreSearch: true })
+            .then(m => m || caches.match(relative, { ignoreSearch: true }));
         }
 
-        // ✅ FIX: Ensure premium pages are served correctly even with query params
+        // Ensure premium pages are served correctly even with query params
         if (url.pathname.includes('stafpremium.html')) {
-             return caches.match('/stafpremium.html', { ignoreSearch: true });
+          return caches.match('/staff/app', { ignoreSearch: true })
+            .then(m => m || caches.match('/stafpremium.html', { ignoreSearch: true }));
         }
         if (url.pathname.includes('premium.html')) {
-             return caches.match('/premium.html', { ignoreSearch: true });
+          return caches.match('/manage/premium.html', { ignoreSearch: true })
+            .then(m => m || caches.match('/premium.html', { ignoreSearch: true }));
         }
 
         return caches.match(event.request, { ignoreSearch: true });

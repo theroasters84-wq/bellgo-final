@@ -367,8 +367,6 @@ module.exports = function(socket, context, getMyStore) {
         if (data.autoPrint !== undefined) store.settings.autoPrint = data.autoPrint;
         if (data.printerEnabled !== undefined) store.settings.printerEnabled = data.printerEnabled;
         if (data.autoClosePrint !== undefined) store.settings.autoClosePrint = data.autoClosePrint;
-        if (Array.isArray(data.expensePresets)) store.settings.expensePresets = data.expensePresets;
-        if (Array.isArray(data.fixedExpenses)) store.settings.fixedExpenses = data.fixedExpenses;
         if (data.visibility !== undefined) store.settings.visibility = data.visibility;
         if (data.staffCharge !== undefined) store.settings.staffCharge = data.staffCharge;
         if (data.reservationsEnabled !== undefined) store.settings.reservationsEnabled = data.reservationsEnabled;
@@ -405,6 +403,13 @@ module.exports = function(socket, context, getMyStore) {
         if (data.whitelistEnabled !== undefined) store.settings.whitelistEnabled = data.whitelistEnabled;
         if (data.warnOnBackground !== undefined) store.settings.warnOnBackground = data.warnOnBackground;
         if (data.fakeLockEnabled !== undefined) store.settings.fakeLockEnabled = data.fakeLockEnabled;
+        if (isPlainObject(data.shiftHygiene)) {
+            const currentHygiene = Logic.normalizeShiftHygieneSettings(store.settings.shiftHygiene);
+            store.settings.shiftHygiene = Logic.normalizeShiftHygieneSettings({
+                ...currentHygiene,
+                ...data.shiftHygiene
+            });
+        }
         Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
     });
 };

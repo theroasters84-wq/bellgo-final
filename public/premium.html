@@ -13,7 +13,7 @@
     <link rel="apple-touch-icon" href="admin.png"> 
     <link rel="icon" href="admin.png">
     
-    <link rel="stylesheet" href="/style.css?v=4">
+    <link rel="stylesheet" href="/style.css?v=5">
     
     <script src="https://js.stripe.com/v3/"></script>
     <script src="/socket.io/socket.io.js"></script>
@@ -33,7 +33,7 @@
         
         .modal-box, .qr-box { background: #ffffff !important; color: #1f2937 !important; border: 2px solid #00E676 !important; box-shadow: 0 10px 30px rgba(0,0,0,0.1); }
         .modal-title { color: #00E676 !important; }
-        .settings-section, .settings-sub, #presetPanel, .expenses-section { background: #f9fafb !important; border: 1px solid #e5e7eb !important; color: #1f2937 !important; }
+        .settings-section, .settings-sub, #presetPanel { background: #f9fafb !important; border: 1px solid #e5e7eb !important; color: #1f2937 !important; }
         .settings-label { color: #10B981 !important; }
         .inp-settings, .input-box, .order-text, .extra-name-inp, .extra-price-inp, .chat-inp { background: #ffffff !important; color: #1f2937 !important; border: 1px solid #d1d5db !important; }
         
@@ -82,7 +82,6 @@
                         <button id="btnReservations" class="btn-icon" onclick="App.openReservationsModal()" title="Κρατήσεις">📅</button>
                         <div id="resBadge" class="chat-badge" style="display:none;"></div>
                     </div>
-                    <button id="btnExpenses" class="btn-icon" onclick="App.openExpensesModal()" style="display:none;" title="Έξοδα">💸</button>
                     <button id="btnCashRegister" class="btn-icon" onclick="Apodiksh.openCashRegister()" style="display:none;" title="Ταμειακή">📠</button>
                     <button id="btnWallet" class="btn-icon" onclick="PaySystem.openWalletModal()" style="display:none;" title="Πορτοφόλι">💼</button>
                     <div class="btn-icon-wrapper" id="chatWrapper">
@@ -249,6 +248,10 @@
                         <span data-i18n="online_reservations">ONLINE ΚΡΑΤΗΣΕΙΣ</span>
                         <label class="switch"><input type="checkbox" id="switchReservations" onclick="App.autoSaveSettings()"><span class="slider"></span></label>
                     </div>
+                    <div class="switch-row" id="rowShiftHygiene" title="Αυτόματη σίγαση ανενεργού προσωπικού στο ημερήσιο reset / αδράνεια">
+                        <span data-i18n="shift_hygiene">🌙 ΥΓΙΕΙΝΗ ΒΑΡΔΙΑΣ (Αυτόματη Λήξη)</span>
+                        <label class="switch"><input type="checkbox" id="switchShiftHygieneEnabled" checked onclick="App.autoSaveSettings()"><span class="slider"></span></label>
+                    </div>
                     <div id="rowTotalTables" style="display:flex; justify-content:space-between; align-items:center; margin-top:5px;">
                         <span style="font-size:12px; color:#aaa;" data-i18n="total_tables">ΣΥΝΟΛΟ ΤΡΑΠΕΖΙΩΝ:</span>
                         <input type="number" id="inpTotalTables" class="inp-settings" style="width:60px; text-align:center;" placeholder="0" onblur="App.autoSaveSettings()">
@@ -395,7 +398,7 @@
                 </div>
 
                 <!-- ✅ NEW: STRIPE CONNECT -->
-                <div id="stripeSettingsContainer" class="settings-section" style="background:#222; padding:10px; border-radius:8px; margin-bottom:10px; border:1px solid #444;">
+                <div id="stripeSettingsContainer" class="settings-section stripe-payment-ui" style="background:#222; padding:10px; border-radius:8px; margin-bottom:10px; border:1px solid #444;">
                     <div class="settings-label" style="color:#635BFF;" data-i18n="stripe_payments">💳 STRIPE (Πληρωμές με Κάρτα)</div>
                     <div id="stripeStatus" style="color:#aaa; font-size:12px; margin-bottom:5px;">Κατάσταση: ...</div>
                     <button class="modal-btn" style="background:#635BFF; color:white;" onclick="window.location.href='/connect-stripe'" data-i18n="connect_stripe">🔗 ΣΥΝΔΕΣΗ STRIPE</button>
@@ -582,7 +585,7 @@
                 <button class="modal-btn" style="background:#00E676; color:black; font-size:12px;" onclick="App.processPasoOrder('cash', 'receipt')">🧾 ΑΠΟΔΕΙΞΗ<br>ΜΕΤΡΗΤΑ</button>
                 <button id="btnPasoSoftPosEinv" class="modal-btn" style="background:#0095f6; color:white; font-size:12px; display:none;" onclick="App.processPasoOrder('softpos', 'receipt')">📱 SOFTPOS<br>(+ΑΠΟΔΕΙΞΗ)</button>
                 <button id="btnPasoCardEinv" class="modal-btn" style="background:#00E676; color:black; font-size:12px;" onclick="App.processPasoOrder('card', 'receipt')">🧾 ΑΠΟΔΕΙΞΗ<br>ΚΑΡΤΑ</button>
-                <button class="modal-btn" style="background:#2196F3; color:white; font-size:12px;" onclick="App.processPasoOrder('card', 'qr')">💳 QR CARD<br>(+ΑΠΟΔΕΙΞΗ)</button>
+                <button class="modal-btn stripe-payment-ui" style="background:#2196F3; color:white; font-size:12px;" onclick="App.processPasoOrder('card', 'qr')">💳 QR CARD<br>(+ΑΠΟΔΕΙΞΗ)</button>
                 <button class="modal-btn" style="background:#555; color:white; font-size:12px;" onclick="App.processPasoOrder('cash', 'simple')">🚪 ΑΠΛΟ<br>ΚΛΕΙΣΙΜΟ</button>
             </div>
 
@@ -590,61 +593,11 @@
             <div id="pasoSimpleOptions" style="display:flex; flex-direction:column; gap:10px;">
                 <button id="btnPasoSoftPosSimple" class="modal-btn" style="background:#0095f6; color:white; display:none;" onclick="App.processPasoOrder('softpos', 'simple')">📱 ΠΛΗΡΩΜΗ (SoftPOS)</button>
                 <button id="btnPasoPhysicalPos" class="modal-btn" style="background:#3897f0; color:white;" onclick="App.processPasoOrder('card', 'simple')">💳 POS (ΤΕΡΜΑΤΙΚΟ)</button>
-                <button class="modal-btn" style="background:#833ab4; color:white;" onclick="App.processPasoOrder('card', 'qr')">📱 QR CARD (Stripe)</button>
+                <button class="modal-btn stripe-payment-ui" style="background:#833ab4; color:white;" onclick="App.processPasoOrder('card', 'qr')">📱 QR CARD (Stripe)</button>
                 <button id="btnPasoClosePrint" class="modal-btn" style="background:#00E676; color:black;" onclick="App.processPasoOrder('cash', 'simple')">💵 ΜΕΤΡΗΤΑ & ΕΚΤΥΠΩΣΗ</button>
             </div>
 
             <button onclick="document.getElementById('pasoCheckoutModal').style.display='none'" style="background:none; border:none; color:#777; margin-top:15px;">ΑΚΥΡΟ</button>
-        </div>
-    </div>
-
-    <!-- ✅ NEW: EXPENSES MODAL -->
-    <div id="expensesModal" class="modal-overlay">
-        <div class="modal-box">
-            <h3 class="modal-title" data-i18n="daily_expenses">💸 ΕΞΟΔΑ ΗΜΕΡΑΣ</h3>
-            <div id="expensesTotal" style="font-size:24px; color:#FF5252; font-weight:bold; text-align:center; margin-bottom:15px;">0.00€</div>
-            
-            <!-- FIXED EXPENSES -->
-            <div class="expenses-section" style="margin-bottom:10px; background:#222; padding:10px; border-radius:8px; border:1px solid #444;">
-                <div class="settings-label" style="color:#FFD700;" data-i18n="fixed_expenses">ΠΑΓΙΑ ΕΞΟΔΑ (Αυτόματος Υπολογισμός)</div>
-                <div id="fixedExpensesContainer" style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px;"></div>
-                <div style="display:flex; gap:5px;">
-                    <input type="text" id="inpFixedName" class="inp-settings" data-i18n-placeholder="name_ex_rent" placeholder="Όνομα (π.χ. Ενοίκιο)" style="margin:0; flex:2;">
-                    <input type="number" id="inpFixedPrice" class="inp-settings" placeholder="€" style="margin:0; flex:1;">
-                    <button class="modal-btn" style="width:auto; margin:0; background:#FFD700; color:black;" onclick="App.addFixedExpense()">➕</button>
-                </div>
-            </div>
-
-            <div class="expenses-section" style="margin-bottom:10px; background:#222; padding:10px; border-radius:8px;">
-                <div class="settings-label" data-i18n="quick_add_presets">ΓΡΗΓΟΡΗ ΠΡΟΣΘΗΚΗ (Presets)</div>
-                <div id="expensePresetsContainer" style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px;"></div>
-                <div style="display:flex; gap:5px;">
-                    <input type="text" id="inpNewPreset" class="inp-settings" data-i18n-placeholder="name_ex_bread" placeholder="Όνομα (π.χ. Ψωμί)" style="margin:0; flex:2;">
-                    <input type="number" id="inpNewPresetPrice" class="inp-settings" data-i18n-placeholder="price_optional" placeholder="€ (Προαιρετικό)" style="margin:0; flex:1;">
-                    <button class="modal-btn" style="width:auto; margin:0; background:#2196F3;" onclick="App.addExpensePreset()">➕</button>
-                </div>
-            </div>
-
-            <!-- ✅ NEW: WAGES INPUT (ΜΕΡΟΚΑΜΑΤΑ) -->
-            <div style="margin-bottom:10px; background:#222; padding:10px; border-radius:8px; border:1px solid #444;">
-                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px;">
-                    <span style="color:#FFD700; font-weight:bold;" data-i18n="wages">👷 ΜΕΡΟΚΑΜΑΤΑ (Ημέρας)</span>
-                    <span style="color:#00E676; font-weight:bold;" id="lblWagesTotal">0.00€</span>
-                </div>
-                <div id="wagesContainer" style="display:flex; flex-direction:column; gap:5px; margin-bottom:10px;"></div>
-                <div style="display:flex; gap:5px;">
-                    <input type="text" id="inpWageName" class="inp-settings" placeholder="Όνομα (π.χ. Γιάννης)" style="margin:0; flex:2;">
-                    <input type="number" id="inpWagePrice" class="inp-settings" placeholder="€" style="margin:0; flex:1;">
-                    <button class="modal-btn" style="width:auto; margin:0; background:#FFD700; color:black;" onclick="App.addWage()">➕</button>
-                </div>
-            </div>
-
-            <textarea id="txtExpenses" class="order-text" style="height:65vh; font-size:16px;" data-i18n-placeholder="expenses_placeholder" placeholder="Γράψτε έξοδα (π.χ. Ψωμί . 2,50)..." oninput="App.calcExpensesTotal()"></textarea>
-            
-            <div style="display:flex; justify-content:center; align-items:center; gap:15px; margin-top:5px;">
-                <button class="modal-btn btn-save-expenses" style="background:#00E676; color:black; width:auto; padding:4px 15px; font-size:12px; margin:0;" onclick="App.saveExpenses()"><span data-i18n="save">💾 ΑΠΟΘΗΚΕΥΣΗ</span></button>
-                <button onclick="document.getElementById('expensesModal').style.display='none'" style="background:none; border:none; color:#777; font-size:12px; cursor:pointer; padding:5px;" data-i18n="close">ΚΛΕΙΣΙΜΟ</button>
-            </div>
         </div>
     </div>
 
@@ -753,7 +706,7 @@
         <button onclick="event.stopPropagation(); App.forgotPin()" style="margin-top:20px; background:none; border:none; color:#2196F3; font-size:14px; cursor:pointer;" data-i18n="forgot_pin_sos">🆘 Ξέχασα το PIN</button>
     </div>
 
-    <script type="module" src="premium.js?v=24"></script>
+    <script type="module" src="premium.js?v=25"></script>
     <script src="player.js"></script>
     <script src="keepalive.js?v=4"></script>
     <script>

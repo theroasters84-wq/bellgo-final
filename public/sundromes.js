@@ -18,8 +18,8 @@ export const Sundromes = {
             name: '2. 👨‍🍳 Manager & Παραγγελιοληψία', 
             price: 10, 
             stripeId: 'price_1TDRNaJAVbLLS5Ip8prJmGrD',
-            desc: 'Παραγγελιοληψία, Έξοδα, Στατιστικά (Tζίροι/Άτομο), Εκτυπωτές.',
-            ui_ids: ['desktopArea', 'btnNewOrderSidebar', 'btnExpenses', 'btnMenuToggle', 'btnSettings', 'btnWallet', 'btnFakeLock', 'rowSwitchStaff', 'rowSwitchCust', 'rowStaffCharge', 'rowPrinterEnabled', 'btnSettingsStore', 'btnSettingsPrint', 'btnSettingsBot', 'rowTotalTables', 'btnSettingsAdmin'] // ✅ Staff & Charge controlled here
+            desc: 'Παραγγελιοληψία, Στατιστικά (Tζίροι/Άτομο), Εκτυπωτές.',
+            ui_ids: ['desktopArea', 'btnNewOrderSidebar', 'btnMenuToggle', 'btnSettings', 'btnWallet', 'btnFakeLock', 'rowSwitchStaff', 'rowSwitchCust', 'rowStaffCharge', 'rowPrinterEnabled', 'btnSettingsStore', 'btnSettingsPrint', 'btnSettingsBot', 'rowTotalTables', 'btnSettingsAdmin'] // ✅ Staff & Charge controlled here
         },
         { 
             key: 'pack_delivery', 

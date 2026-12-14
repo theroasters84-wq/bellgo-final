@@ -1,34 +1,31 @@
 /* --------------------------------------------------------------------------
    AUDIO ENGINE & BACKGROUND NOTIFICATIONS
    --------------------------------------------------------------------------
-   1. Dual Player Strategy (KeepAlive + Alarm)
-   2. Media Session Support (Lock Screen Controls)
-   3. Background Web Notifications (Loop Support)
+   1. Alarm Player (/alert.mp3 + Web Audio Synth Fallback)
+   2. Background Web Notifications
 -------------------------------------------------------------------------- */
 
 const AudioEngine = {
-    keepAlivePlayer: null, // Player 1: Κρατάει την μπάρα (tone19hz)
-    alarmPlayer: null,     // Player 2: Κάνει τον θόρυβο (alert)
+    alarmPlayer: null,     // Κάνει τον θόρυβο (alert)
     isRinging: false,
+    _isStarting: false,
     wakeLock: null,
     vibInt: null,
     useSynth: false, // ✅ Flag for fallback
     synthInterval: null, // ✅ Interval for synth loop
 
+    isActivelyRinging() {
+        if (!this.isRinging) return false;
+        if (this._isStarting) return true;
+        const audioPlaying = Boolean(this.alarmPlayer && !this.alarmPlayer.paused && !this.alarmPlayer.ended);
+        const synthPlaying = Boolean(this.synthInterval);
+        return audioPlaying || synthPlaying;
+    },
+
     async init() {
-        console.log("🔊 AudioEngine: DUAL PLAYER STRATEGY");
+        console.log("🔊 AudioEngine: ALARM PLAYER INIT");
 
-        // --- 1. SETUP PLAYER 1 (KEEP ALIVE / BAR OWNER) ---
-        if (!this.keepAlivePlayer) {
-            this.keepAlivePlayer = document.createElement("audio");
-            this.keepAlivePlayer.id = 'keepAlive';
-            this.keepAlivePlayer.src = "/tone19hz.wav"; 
-            this.keepAlivePlayer.loop = true;
-            this.keepAlivePlayer.volume = 1.0; 
-            document.body.appendChild(this.keepAlivePlayer);
-        }
-
-        // --- 2. SETUP PLAYER 2 (ALARM SOUND) ---
+        // --- SETUP ALARM SOUND ---
         if (!this.alarmPlayer) {
             this.alarmPlayer = document.createElement("audio");
             this.alarmPlayer.id = 'alarmSound';
@@ -46,71 +43,44 @@ const AudioEngine = {
         }
 
         this.requestWakeLock();
-        this.setupMediaSession();
-
-        // Ξεκινάμε το "Χαλί"
-        try {
-            await this.keepAlivePlayer.play();
-            this.updateDisplay("online");
-            console.log("✅ Keep-Alive Running");
-        } catch (e) {
-            console.log("⏳ Waiting for interaction to start AudioEngine...");
-        }
-    },
-
-    setupMediaSession() {
-        if (!("mediaSession" in navigator)) return;
-
-        // Όταν πατάς κουμπί στην μπάρα (Play/Pause/Next), κάνουμε ΑΠΟΔΟΧΗ
-        const handleNotificationClick = () => {
-            console.log("👆 Notification Button Clicked");
-            
-            if (this.isRinging) {
-                // ΣΗΜΑΝΤΙΚΟ: Καλουμε την Global συνάρτηση του App (premium.html)
-                if (window.App && window.App.acceptAlarm) {
-                    window.App.acceptAlarm(); 
-                } else {
-                    this.stopAlarm(); // Fallback
-                }
-            } else {
-                // Αν δεν χτυπάει, απλά σιγουρεύουμε ότι ο Player 1 παίζει
-                this.keepAlivePlayer.play();
-            }
-        };
-
-        // Συνδέουμε όλα τα κουμπιά
-        navigator.mediaSession.setActionHandler('play', handleNotificationClick);
-        navigator.mediaSession.setActionHandler('pause', handleNotificationClick);
-        navigator.mediaSession.setActionHandler('stop', handleNotificationClick);
-        navigator.mediaSession.setActionHandler('previoustrack', handleNotificationClick);
-        navigator.mediaSession.setActionHandler('nexttrack', handleNotificationClick);
     },
 
     // --- ΚΛΗΣΗ (Triggered by Socket) ---
     async triggerAlarm() {
-        if (this.isRinging) return;
+        if (this.isActivelyRinging()) return;
         this.isRinging = true;
+        this._isStarting = true;
 
         console.log("🚨 ALARM TRIGGERED");
 
-        // 1. Αλλάζουμε τα γράμματα στην μπάρα
-        this.updateDisplay("alarm");
-
-        // 2. Ξεκινάμε τον ΘΟΡΥΒΟ (File or Synth)
-        if (this.useSynth) {
-            this.startSynthLoop();
-        } else {
-            if (this.alarmPlayer) {
-                this.alarmPlayer.currentTime = 0;
-                try {
-                    await this.alarmPlayer.play();
-                } catch(e) { 
-                    console.error("Audio Play Error:", e); 
-                    this.startSynthLoop(); // Fallback if play fails
-                }
+        // 1. Ξεκινάμε τον ΘΟΡΥΒΟ (File or Synth)
+        try {
+            if (this.useSynth) {
+                this.startSynthLoop();
             } else {
-                this.startSynthLoop(); // Fallback if player not ready
+                if (this.alarmPlayer) {
+                    this.alarmPlayer.currentTime = 0;
+                    try {
+                        await this.alarmPlayer.play();
+                    } catch(e) { 
+                        console.error("Audio Play Error:", e); 
+                        if (this.isRinging) this.startSynthLoop(); // Fallback if play fails
+                    }
+                } else {
+                    this.startSynthLoop(); // Fallback if player not ready
+                }
             }
+        } finally {
+            this._isStarting = false;
+        }
+
+        if (!this.isRinging) {
+            if (this.alarmPlayer) {
+                this.alarmPlayer.pause();
+                this.alarmPlayer.currentTime = 0;
+            }
+            this.stopSynthLoop();
+            return;
         }
 
         // 3. UI Overlay (Αν υπάρχει στο HTML)
@@ -134,8 +104,9 @@ const AudioEngine = {
 
     // --- ΑΠΟΔΟΧΗ ---
     stopAlarm() {
-        if (!this.isRinging) return; 
+        if (!this.isRinging && !this._isStarting) return; 
         this.isRinging = false;
+        this._isStarting = false;
 
         console.log("✅ ALARM STOPPED (Audio Engine)");
 
@@ -146,35 +117,11 @@ const AudioEngine = {
         }
         this.stopSynthLoop(); // ✅ Stop Synth
 
-        // 2. Επαναφέρουμε τα γράμματα
-        this.updateDisplay("online");
-
-        // 3. UI Hide
+        // 2. UI Hide
         const overlay = document.getElementById('alarmOverlay');
         if (overlay) overlay.style.display = 'none';
 
         this.vibrate(false);
-    },
-
-    updateDisplay(state) {
-        if (!("mediaSession" in navigator)) return;
-
-        if (state === "alarm") {
-            navigator.mediaSession.metadata = new MediaMetadata({
-                title: "🚨 ΚΛΗΣΗ ΚΟΥΖΙΝΑΣ",
-                artist: "Πάτα ΠΑΥΣΗ για Αποδοχή",
-                album: "BellGo Alert",
-                artwork: [{ src: "/admin.png", sizes: "512x512", type: "image/png" }]
-            });
-        } else {
-            navigator.mediaSession.metadata = new MediaMetadata({
-                title: "BellGo Online",
-                artist: "Σύστημα Ενεργό",
-                album: "Αναμονή...",
-                artwork: [{ src: "/admin.png", sizes: "512x512", type: "image/png" }]
-            });
-        }
-        navigator.mediaSession.playbackState = "playing";
     },
 
     vibrate(active) {

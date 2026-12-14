@@ -166,11 +166,15 @@
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
         import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
         import { firebaseConfig, stripeKey, vapidKey } from './config.js';
+        import { PushNotifications, ShiftDuty } from './shared-utils.js';
 
         const userData = JSON.parse(localStorage.getItem('bellgo_session') || '{}');
 
         const app = initializeApp(firebaseConfig);
-        const messaging = getMessaging(app);
+        let messaging = null;
+        try {
+            messaging = getMessaging(app);
+        } catch (e) { console.warn("Firebase Messaging not supported (needs HTTPS):", e); }
 
         // STRIPE KEY (ασφαλής αρχικοποίηση με fallback από /stripe-config)
         const isValidStripeKey = (key) => typeof key === 'string' && /^pk_(live|test)_[A-Za-z0-9]+$/.test(key);
@@ -189,6 +193,9 @@
         let isAlarmActive = false;
 
         document.addEventListener('visibilitychange', () => {
+            if (socket && socket.connected) {
+                socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
+            }
             if (document.hidden && isAlarmActive) {
                 console.log("⚠️ Screen off -> Auto Accept!");
                 App.acceptAlarm();
@@ -196,45 +203,56 @@
         });
 
         // FCM
+        let swMessageListenerAttached = false;
         async function setupNotifications() {
-            // ✅ NEW: Disable on Laptop/Desktop
-            const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-            if (!isMobile) return;
-
+            let reg = null;
             if ('serviceWorker' in navigator) {
                 try {
                     // ✅ FIX: Καθαρισμός παλιού Root SW
                     const regs = await navigator.serviceWorker.getRegistrations();
-                    for (const reg of regs) {
-                        if (reg.scope === window.location.origin + '/') {
-                            await reg.unregister();
+                    for (const existingReg of regs) {
+                        if (existingReg.scope === window.location.origin + '/') {
+                            await existingReg.unregister();
                             console.log('🧹 Old Root SW Removed');
                         }
                     }
                     // ✅ FIX: Εγγραφή με Scope /manage/
-                    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/manage/' });
-                    
-                    if (window.Capacitor?.Plugins?.PushNotifications) {
-                        const PushNotifications = window.Capacitor.Plugins.PushNotifications;
-                        await PushNotifications.createChannel({ id: 'bellgo_alarm_channel', name: 'BellGo Urgent', importance: 5, visibility: 1, sound: 'alert_sound', vibration: true });
-                        PushNotifications.addListener('pushNotificationActionPerformed', () => App.triggerAlarmScreen());
-                    }
-                    const permission = await Notification.requestPermission();
-                    if (permission === 'granted') {
-                        // ✅ ADDED YOUR VAPID KEY HERE
-                        const token = await getToken(messaging, { 
-                            vapidKey: vapidKey, 
-                            serviceWorkerRegistration: reg 
-                        });
-                        if (token) {
-                            localStorage.setItem('fcm_token', token);
-                            if (window.socket && window.socket.connected) window.socket.emit('update-token', { username: userData.name, token: token, role: userData.role, isNative: !!window.Capacitor });
+                    reg = await navigator.serviceWorker.register('/sw.js', { scope: '/manage/' });
+                } catch(e) { console.log("SW Error:", e); }
+
+                if (!swMessageListenerAttached) {
+                    swMessageListenerAttached = true;
+                    navigator.serviceWorker.addEventListener('message', (event) => {
+                        if (event.data && event.data.type === 'logout') {
+                            App.logout(true);
                         }
-                    }
-                } catch(e) { console.log("FCM Error:", e); }
+                    });
+                }
             }
+
+            try {
+                PushNotifications.checkPermission(
+                    messaging,
+                    (token) => PushNotifications.syncToken({ username: userData.name, token: token, role: userData.role, isNative: !!window.Capacitor }),
+                    false,
+                    { serviceWorkerRegistration: reg, onActionPerformed: () => App.triggerAlarmScreen() }
+                );
+            } catch(e) { console.log("FCM Error:", e); }
         }
-        onMessage(messaging, () => App.triggerAlarmScreen());
+        if (messaging) {
+            onMessage(messaging, (payload) => {
+                const data = (payload && payload.data) ? payload.data : {};
+                if (data.type === 'logout') {
+                    App.logout(true);
+                    return;
+                }
+                if (data.type === 'info') {
+                    console.log('🔔 Info Message:', payload);
+                    return;
+                }
+                App.triggerAlarmScreen((data.title || data.location) ? { source: data.title, location: data.location } : undefined);
+            });
+        }
 
         // APP LOGIC
         window.socket = null;
@@ -290,8 +308,21 @@
 
                 socket.on('connect', () => {
                     document.getElementById('connDot').style.background = '#00E676';
+                    const devMeta = PushNotifications.getDeviceMeta();
                     const isNative = !!window.Capacitor;
-                    socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: localStorage.getItem('fcm_token'), isNative: isNative });
+                    socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+                    PushNotifications.flushPendingToken(socket);
+                });
+
+                socket.on('duty-status-update', (data) => {
+                    ShiftDuty.applyServerState(data);
+                });
+
+                socket.on('alarm-blocked-off-duty', (data) => {
+                    if (!data || !data.target) return;
+                    if (confirm(`Ο/Η ${data.target} είναι Εκτός Βάρδιας (Σίγαση).\nΘέλετε να στείλετε κλήση παρόλα αυτά;`)) {
+                        socket.emit('trigger-alarm', { target: data.target, source: "Admin", force: true });
+                    }
                 });
 
                 socket.on('subscription-required', (data) => {
@@ -398,15 +429,15 @@
                 else { socket.connect(); socket.once('connect', send); }
             },
 
-            logout: () => {
-                if (socket) socket.emit('manual-logout');
+            logout: (isRemote = false) => {
+                if (!isRemote && socket && socket.connected) socket.emit('manual-logout', { deviceId: PushNotifications.getDeviceId(), token: localStorage.getItem('fcm_token') || null });
                 localStorage.removeItem('bellgo_session');
                 localStorage.removeItem('isRinging');
                 window.location.replace("login.html");
             },
 
             forceReconnect: () => { if(socket) { socket.disconnect(); setTimeout(() => socket.connect(), 300); } },
-            startHeartbeat: () => { setInterval(() => { if (socket && socket.connected) socket.emit('heartbeat'); }, 3000); },
+            startHeartbeat: () => { setInterval(() => { if (socket && socket.connected) socket.emit('heartbeat', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() }); }, 3000); },
 
             renderStaffList: (list) => {
                 const container = document.getElementById('staffList');
@@ -417,11 +448,12 @@
                     const row = document.createElement('div');
                     row.className = 'staff-row';
                     const btn = document.createElement('button');
-                    const isAway = u.status === 'away';
+                    const isOffDuty = u.dutyStatus === 'off_duty';
+                    const isAway = isOffDuty || u.status === 'away';
                     
                     btn.className = `btn-staff ${u.role} ${isAway ? 'ghost' : ''}`;
-                    let stTxt = isAway ? "⚠️ BACKGROUND" : "IDLE";
-                    let stCol = isAway ? "#FF9800" : "white";
+                    let stTxt = isOffDuty ? "🌙 ΕΚΤΟΣ ΒΑΡΔΙΑΣ" : (isAway ? "⚠️ BACKGROUND" : "IDLE");
+                    let stCol = isOffDuty ? "#9ca3af" : (isAway ? "#FF9800" : "white");
                     
                     if(u.isRinging) { 
                         stTxt = "📞 ΚΛΗΣΗ..."; 
@@ -430,7 +462,12 @@
 
                     btn.innerHTML = `<span>${u.username}</span><span id="status-${u.username}" style="color:${stCol}">${stTxt}</span>`;
                     btn.onclick = () => {
-                        socket.emit('trigger-alarm', u.username);
+                        let forceCall = false;
+                        if (isOffDuty && u.dutyReason === 'manual') {
+                            if (!confirm(`Ο/Η ${u.username} είναι Εκτός Βάρδιας (Σίγαση).\nΘέλετε να στείλετε κλήση παρόλα αυτά;`)) return;
+                            forceCall = true;
+                        }
+                        socket.emit('trigger-alarm', forceCall ? { target: u.username, source: "Admin", force: true } : u.username);
                         const span = document.getElementById(`status-${u.username}`);
                         if(span) { span.innerText = "📞 ΚΛΗΣΗ..."; span.style.color = "yellow"; }
                     };

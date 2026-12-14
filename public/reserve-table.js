@@ -79,7 +79,7 @@ export const ReserveTable = {
                 <h3 style="color:#10B981;">${t('payment_method') || 'Τρόπος Πληρωμής'}</h3>
                 <button id="btnCallWaiter" style="width:100%; padding:15px; margin-bottom:10px; background:#F59E0B; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(245,158,11,0.3);">🛎️ ${t('btn_call_waiter') || 'ΚΛΗΣΗ ΣΕΡΒΙΤΟΡΟΥ'}</button>
                 <button id="btnPayPosAtTable" style="width:100%; padding:15px; margin-bottom:10px; background:#10B981; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(16,185,129,0.3);">📱 ΠΛΗΡΩΜΗ ΣΤΟ ΤΡΑΠΕΖΙ (POS)</button>
-                <button id="btnPayStripe" style="width:100%; padding:15px; margin-bottom:10px; background:#635BFF; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(99,91,255,0.3);">💳 ${t('btn_pay_stripe') || 'ONLINE (Stripe)'}</button>
+                <button id="btnPayStripe" class="stripe-payment-ui" style="width:100%; padding:15px; margin-bottom:10px; background:#635BFF; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(99,91,255,0.3);">💳 ${t('btn_pay_stripe') || 'ONLINE (Stripe)'}</button>
                 <button id="btnBack3" style="background:none; border:none; color:#6b7280; font-weight:bold; margin-top:10px; cursor:pointer;">${t('back') || '🔙 ΠΙΣΩ'}</button>
             </div>
         `;

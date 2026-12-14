@@ -200,6 +200,12 @@
     <script src="player.js"></script>
     <script src="keepalive.js?v=4"></script>
     <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js', { scope: '/manage/' })
+                .then(() => console.log('✅ Kitchen Service Worker Registered'))
+                .catch(err => console.log('❌ Kitchen SW Error:', err));
+        }
+
         // ✅ Inject Security Functions to App (Since kitchen.js is not in context)
         window.addEventListener('load', () => {
             if (window.App) {

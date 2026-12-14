@@ -93,7 +93,8 @@ export const AdminUI = {
                     } else if(window.Admin && window.Admin.logout) {
                         window.Admin.logout(); 
                     } else { 
-                        if(window.socket) window.socket.emit('manual-logout');
+                        const deviceId = (window.PushNotifications && window.PushNotifications.getDeviceId) ? window.PushNotifications.getDeviceId() : localStorage.getItem('bellgo_device_id');
+                        if(window.socket) window.socket.emit('manual-logout', { deviceId, token: localStorage.getItem('fcm_token') || null });
                         setTimeout(() => {
                             localStorage.removeItem('bellgo_session'); 
                             window.location.replace("login.html"); 
@@ -127,13 +128,23 @@ export const AdminUI = {
                         <span class="slider round"></span>
                     </label>
                 </div>
-                <div style="display:flex; justify-content:space-between; align-items:center; padding:15px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:15px; border-bottom:1px solid #e5e7eb;">
                     <div style="text-align:left;">
                         <strong style="color:#1f2937; font-size:14px;">🔒 Κλείδωμα Εφαρμογής</strong>
                         <div style="font-size:11px; color:#6b7280;">(Ασφαλής οθόνη στην τσέπη)</div>
                     </div>
                     <label class="switch" style="margin:0;">
                         <input type="checkbox" id="switchFakeLockDynamic">
+                        <span class="slider round"></span>
+                    </label>
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; padding:15px;">
+                    <div style="text-align:left;">
+                        <strong style="color:#1f2937; font-size:14px;">🔕 Εκτός Βάρδιας</strong>
+                        <div style="font-size:11px; color:#6b7280;">(Παύση ειδοποιήσεων χωρίς έξοδο)</div>
+                    </div>
+                    <label class="switch" style="margin:0;">
+                        <input type="checkbox" id="switchOffDutyDynamic" data-duty-toggle="true">
                         <span class="slider round"></span>
                     </label>
                 </div>
@@ -159,10 +170,23 @@ export const AdminUI = {
                 if (btnFakeLock) btnFakeLock.style.display = isEnabled ? 'flex' : 'none';
                 if (window.socket && window.socket.connected) window.socket.emit('save-store-settings', { fakeLockEnabled: isEnabled });
             });
+            document.getElementById('switchOffDutyDynamic').addEventListener('change', (e) => {
+                const isOff = e.target.checked;
+                if (window.ShiftDuty) {
+                    window.ShiftDuty.setStatus(isOff ? 'off_duty' : 'on_duty');
+                } else {
+                    localStorage.setItem('bellgo_duty_status', isOff ? 'off_duty' : 'on_duty');
+                    if (window.socket && window.socket.connected) {
+                        window.socket.emit('set-duty-status', { status: isOff ? 'off_duty' : 'on_duty' });
+                    }
+                }
+            });
         }
         if (document.getElementById('switchWarnOnBackgroundDynamic')) {
             document.getElementById('switchWarnOnBackgroundDynamic').checked = (localStorage.getItem('bellgo_keepalive') !== 'false');
             document.getElementById('switchFakeLockDynamic').checked = (localStorage.getItem('bellgo_fakelock') !== 'false');
+            const swOffDuty = document.getElementById('switchOffDutyDynamic');
+            if (swOffDuty) swOffDuty.checked = (localStorage.getItem('bellgo_duty_status') === 'off_duty');
         }
 
         // ✅ NEW: Αυτόματη αποθήκευση αμέσως μόλις πληκτρολογείς στις ρυθμίσεις
@@ -349,48 +373,6 @@ export const AdminUI = {
             container.appendChild(row);
         });
         document.getElementById('scheduleModal').style.display = 'flex';
-    },
-
-    openExpensesModal: () => {
-        document.getElementById('expensesModal').style.display = 'flex';
-        if(window.App.renderExpensePresets) window.App.renderExpensePresets();
-        if(window.App.renderFixedExpenses) window.App.renderFixedExpenses();
-        
-        const now = new Date();
-        const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Europe/Athens' });
-        const [year, month, day] = dateStr.split('-');
-        const monthKey = `${year}-${month}`;
-        
-        let currentText = "";
-        if (window.App.cachedStats && window.App.cachedStats[monthKey] && window.App.cachedStats[monthKey].days[day] && window.App.cachedStats[monthKey].days[day].expenses) {
-            currentText = window.App.cachedStats[monthKey].days[day].expenses.text || "";
-        }
-        document.getElementById('txtExpenses').value = currentText;
-        
-        let currentWages = 0;
-        let currentWagesList = [];
-        if (window.App.cachedStats && window.App.cachedStats[monthKey] && window.App.cachedStats[monthKey].days[day] && window.App.cachedStats[monthKey].days[day].expenses) {
-            currentWages = window.App.cachedStats[monthKey].days[day].expenses.wages || 0;
-            currentWagesList = window.App.cachedStats[monthKey].days[day].expenses.wagesList || [];
-        }
-        
-        // Backward compatibility: If there are wages but no list, convert it to a generic item
-        if (currentWages > 0 && currentWagesList.length === 0) {
-             currentWagesList = [{name: 'Γενικό', price: currentWages}];
-        }
-        
-        window.App.dailyWagesList = currentWagesList;
-        if(window.App.renderWages) window.App.renderWages();
-
-        if(window.App.calcExpensesTotal) window.App.calcExpensesTotal();
-
-        const txt = document.getElementById('txtExpenses');
-        const modal = document.getElementById('expensesModal');
-        if (txt && !txt.dataset.hasListeners) {
-            txt.dataset.hasListeners = "true";
-            txt.addEventListener('focus', () => { modal.classList.add('writing-mode'); });
-            txt.addEventListener('blur', () => { setTimeout(() => modal.classList.remove('writing-mode'), 150); });
-        }
     },
 
     openTableQrModal: () => {
