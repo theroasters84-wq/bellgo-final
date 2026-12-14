@@ -18,8 +18,6 @@ export function initPremiumSockets(App, userData) {
     socket.on('connect', () => {
         document.getElementById('connDot').style.background = '#00E676';
         const devMeta = PushNotifications.getDeviceMeta();
-        // ✅ NEW: Send Status Immediately on Connect
-        socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
         socket.emit('join-store', { 
             storeName: userData.store, 
@@ -34,6 +32,7 @@ export function initPremiumSockets(App, userData) {
         });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         if (App && typeof App.syncPushToken === 'function') {
             App.syncPushToken({ silent: true });
         }
@@ -67,6 +66,7 @@ export function initPremiumSockets(App, userData) {
         socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
         socket.emit('get-reservations');
     }
@@ -459,8 +459,6 @@ export function initPremiumSockets(App, userData) {
     });
 
     socket.on('ring-bell', (data) => {
-        socket.emit('alarm-received'); // ✅ Emit received
-
         console.log("🔔 ΕΛΗΦΘΗ ΣΗΜΑ ΚΛΗΣΗΣ ΑΠΟ SERVER:", data);
         
         if (data && data.roleTarget && data.roleTarget !== 'admin') return; // ✅ Αγνοεί κλήσεις αν δεν προορίζονται για Admin
@@ -512,19 +510,11 @@ export function initPremiumSockets(App, userData) {
 
         // ✅ FIX: Avoid resetting AudioEngine while actively ringing; fallback to Synth if AudioEngine is missing
         if(window.AudioEngine) {
-            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                ? window.AudioEngine.isActivelyRinging()
-                : Boolean(window.AudioEngine.isRinging && (
-                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                    window.AudioEngine.synthInterval
-                ));
-            if (!isActivelyRinging) {
-                window.AudioEngine.isRinging = false;
-                window.AudioEngine.triggerAlarm(data ? data.source : null);
-            }
+            const audioPromise = window.AudioEngine.triggerAlarm(data ? data.source : null);
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
         } else {
             const audio = new Audio('/alert.mp3');
-            audio.play().catch(e => {
+            const audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(e => {
                 try {
                     const AudioContext = window.AudioContext || window.webkitAudioContext;
                     if (AudioContext) {
@@ -541,7 +531,9 @@ export function initPremiumSockets(App, userData) {
                         osc.stop(ctx.currentTime + 0.5);
                     }
                 } catch(err){}
+                return { audioPlaying: false };
             });
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
             if(navigator.vibrate) navigator.vibrate([1000, 500, 1000]);
         }
         

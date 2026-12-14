@@ -2309,14 +2309,44 @@ module.exports = {
 
     isAndroidWebViewSocket(socket) {
         try {
-            const ua = (socket && socket.handshake && socket.handshake.headers && socket.handshake.headers['user-agent'])
-                ? String(socket.handshake.headers['user-agent'])
-                : '';
+            const headers = (socket && socket.handshake && socket.handshake.headers) || {};
+            const ua = headers['user-agent'] ? String(headers['user-agent']) : '';
+            const requestedWith = headers['x-requested-with'] ? String(headers['x-requested-with']).trim().toLowerCase() : '';
+            if (requestedWith && requestedWith !== 'xmlhttprequest' && !requestedWith.includes('chrome') && !requestedWith.includes('browser') && /bellgo|roasters/i.test(requestedWith)) {
+                return true;
+            }
             if (!ua || !/Android/i.test(ua)) return false;
-            return /;\s*wv\)|\bwv\b/i.test(ua);
+            return /;\s*wv\)|\bwv\b/i.test(ua) || (/Version\/\d+\.\d+/i.test(ua) && /Chrome\//i.test(ua));
         } catch (_) {
             return false;
         }
+    },
+
+    isNativeClientSocket(socket) {
+        try {
+            if (this.isAndroidWebViewSocket(socket)) return true;
+            const headers = (socket && socket.handshake && socket.handshake.headers) || {};
+            const ua = headers['user-agent'] ? String(headers['user-agent']) : '';
+            if (ua && /\b(?:okhttp|dalvik)\b/i.test(ua)) {
+                return true;
+            }
+            return false;
+        } catch (_) {
+            return false;
+        }
+    },
+
+    resolveTriStateIsNative(incomingIsNative, ...protectedFlags) {
+        if (incomingIsNative === true || protectedFlags.some(f => f === true)) {
+            return true;
+        }
+        if (incomingIsNative === false) {
+            return false;
+        }
+        if (protectedFlags.some(f => f === false) && !protectedFlags.some(f => f === undefined)) {
+            return false;
+        }
+        return undefined;
     },
 
     markTokenInvalidated(token, now = Date.now()) {
@@ -2467,15 +2497,18 @@ module.exports = {
             if (legacy && typeof legacy.token === 'string' && legacy.token.trim()) {
                 const legacyToken = legacy.token.trim();
                 const legacyDevKey = `tok:${hashFcmTokenInternal(legacyToken).slice(0, 16)}`;
-                record.devices[legacyDevKey] = {
+                const legacyDevice = {
                     token: legacyToken,
                     role: this.normalizeRole(legacy.role, record.role),
-                    isNative: Boolean(legacy.isNative),
-                    isAndroid: Boolean(legacy.isNative),
-                    platform: legacy.isNative ? 'native-android' : 'unknown',
+                    isAndroid: legacy.isNative === true,
+                    platform: legacy.isNative === true ? 'native-android' : (legacy.isNative === false ? 'web' : 'unknown'),
                     updatedAt: now,
                     lastSeenAt: now
                 };
+                if (typeof legacy.isNative === 'boolean') {
+                    legacyDevice.isNative = legacy.isNative;
+                }
+                record.devices[legacyDevKey] = legacyDevice;
             }
             store.staffDevices[username] = record;
         } else {
@@ -2510,18 +2543,29 @@ module.exports = {
             const record = this.ensureUserDeviceRecord(store, username, role, now);
             if (!record) return;
             if (token) {
-                const alreadyExists = Object.values(record.devices).some(d => d && d.token === token);
-                if (!alreadyExists) {
+                const existingSameToken = Object.values(record.devices).find(d => d && d.token === token);
+                if (!existingSameToken) {
                     const devKey = `tok:${hashFcmTokenInternal(token).slice(0, 16)}`;
-                    record.devices[devKey] = {
+                    const hydratedDevice = {
                         token,
                         role,
-                        isNative: Boolean(legacy.isNative),
-                        isAndroid: Boolean(legacy.isNative),
-                        platform: legacy.isNative ? 'native-android' : 'unknown',
+                        isAndroid: legacy.isNative === true,
+                        platform: legacy.isNative === true ? 'native-android' : (legacy.isNative === false ? 'web' : 'unknown'),
                         updatedAt: now,
                         lastSeenAt: now
                     };
+                    if (typeof legacy.isNative === 'boolean') {
+                        hydratedDevice.isNative = legacy.isNative;
+                    }
+                    record.devices[devKey] = hydratedDevice;
+                } else if (legacy.isNative === true && existingSameToken.isNative !== true) {
+                    // Προστασία isNative: true — αναβάθμιση τυχόν υποβαθμισμένου record που έχει το ίδιο native token
+                    existingSameToken.isNative = true;
+                    existingSameToken.isAndroid = true;
+                    if (!existingSameToken.platform || existingSameToken.platform === 'unknown' || existingSameToken.platform === 'web-android' || existingSameToken.platform === 'web-mobile') {
+                        existingSameToken.platform = 'native-android';
+                    }
+                    mutated = true;
                 }
             }
         });
@@ -2600,26 +2644,31 @@ module.exports = {
             return false;
         }
 
-        // Προτεραιότητα στο Native APK token για το legacy staffTokens, αλλιώς το πιο πρόσφατο
+        // Προτεραιότητα στο Native APK token (true > legacy undefined > false), αλλιώς το πιο πρόσφατο
+        const nativeRank = (d) => (d.isNative === true ? 2 : (d.isNative === undefined ? 1 : 0));
         validDevices.sort((a, b) => {
-            const nativeDiff = (b.isNative ? 1 : 0) - (a.isNative ? 1 : 0);
+            const nativeDiff = nativeRank(b) - nativeRank(a);
             if (nativeDiff !== 0) return nativeDiff;
             return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
         });
 
         const chosen = validDevices[0];
+        const existing = store.staffTokens[username];
         const nextEntry = {
             token: chosen.token,
-            role: this.normalizeRole(chosen.role || (record && record.role), 'waiter'),
-            isNative: Boolean(chosen.isNative)
+            role: this.normalizeRole(chosen.role || (record && record.role), 'waiter')
         };
+        if (chosen.isNative === true || (existing && existing.token === chosen.token && existing.isNative === true)) {
+            nextEntry.isNative = true;
+        } else if (chosen.isNative === false) {
+            nextEntry.isNative = false;
+        }
 
-        const existing = store.staffTokens[username];
         const unchanged = Boolean(
             existing &&
             existing.token === nextEntry.token &&
             existing.role === nextEntry.role &&
-            Boolean(existing.isNative) === nextEntry.isNative
+            existing.isNative === nextEntry.isNative
         );
 
         if (!unchanged) {
@@ -2636,7 +2685,7 @@ module.exports = {
         deviceKey,
         token = null,
         role = 'waiter',
-        isNative = false,
+        isNative = undefined,
         isAndroid = false,
         platform = 'unknown',
         now = Date.now(),
@@ -2694,42 +2743,59 @@ module.exports = {
 
         const existingDev = record.devices[deviceKey];
         const nextToken = cleanToken || (existingDev ? existingDev.token : null);
-        // Προστασία isNative: true — δεν υποβαθμίζεται ποτέ σε false για ίδιο native token ή ίδια native συσκευή (π.χ. Android WebView)
+        // Προστασία isNative: true — δεν υποβαθμίζεται ποτέ σε false για ίδιο native token ή ίδια native συσκευή (π.χ. Android WebView / APK token rotation)
         const existingSameTokenNative = Boolean(
             cleanToken && (
                 dedupWasNative ||
-                (existingDev && existingDev.isNative && (!existingDev.token || existingDev.token === cleanToken)) ||
-                (store.staffTokens && store.staffTokens[username] && store.staffTokens[username].token === cleanToken && store.staffTokens[username].isNative)
+                (existingDev && existingDev.isNative === true && (!existingDev.token || existingDev.token === cleanToken)) ||
+                (store.staffTokens && store.staffTokens[username] && store.staffTokens[username].token === cleanToken && store.staffTokens[username].isNative === true)
             )
         );
         const existingSameDeviceNative = Boolean(
-            existingDev && existingDev.isNative && (!cleanToken || !existingDev.token || existingDev.token === cleanToken)
+            existingDev && existingDev.isNative === true && (
+                deviceKey.startsWith('dev:') ||
+                !cleanToken ||
+                !existingDev.token ||
+                existingDev.token === cleanToken
+            )
         );
-        const nextIsNative = Boolean(isNative) || existingSameTokenNative || existingSameDeviceNative;
-        const nextIsAndroid = Boolean(isAndroid || nextIsNative || (existingDev && existingDev.isAndroid));
-        const nextPlatform = (nextIsNative && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
+        let nextIsNative;
+        if (isNative === true || existingSameTokenNative || existingSameDeviceNative) {
+            nextIsNative = true;
+        } else if (isNative === false) {
+            nextIsNative = false;
+        } else if (existingDev && typeof existingDev.isNative === 'boolean') {
+            nextIsNative = existingDev.isNative;
+        } else {
+            nextIsNative = undefined;
+        }
+        const nextIsAndroid = Boolean(isAndroid || nextIsNative === true || (existingDev && existingDev.isAndroid));
+        const nextPlatform = (nextIsNative === true && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
             ? (existingDev && existingDev.platform && existingDev.platform.startsWith('native') ? existingDev.platform : 'native-android')
             : (platform && platform !== 'unknown'
                 ? platform
-                : (existingDev && existingDev.platform ? existingDev.platform : (nextIsNative ? 'native-android' : (nextIsAndroid ? 'web-mobile' : 'unknown'))));
+                : (existingDev && existingDev.platform ? existingDev.platform : (nextIsNative === true ? 'native-android' : (nextIsAndroid ? 'web-mobile' : 'unknown'))));
 
         const devChanged = !existingDev
             || (existingDev.token || null) !== (nextToken || null)
             || existingDev.role !== normalizedRole
-            || Boolean(existingDev.isNative) !== nextIsNative
+            || existingDev.isNative !== nextIsNative
             || Boolean(existingDev.isAndroid) !== nextIsAndroid
             || existingDev.platform !== nextPlatform;
 
         if (devChanged) {
-            record.devices[deviceKey] = {
+            const nextDevRecord = {
                 token: nextToken,
                 role: normalizedRole,
-                isNative: nextIsNative,
                 isAndroid: nextIsAndroid,
                 platform: nextPlatform,
                 updatedAt: now,
                 lastSeenAt: now
             };
+            if (typeof nextIsNative === 'boolean') {
+                nextDevRecord.isNative = nextIsNative;
+            }
+            record.devices[deviceKey] = nextDevRecord;
             if (storeName && username && deviceKey) {
                 lastSeenPersistedAt.set(`${storeName}::${username}::${deviceKey}`, now);
             }
@@ -2954,16 +3020,19 @@ module.exports = {
                         ? Object.values(record.devices).filter(d => d && typeof d.token === 'string' && d.token.trim())
                         : [];
                     if (remaining.length > 0) {
+                        const nativeRank = (d) => (d.isNative === true ? 2 : (d.isNative === undefined ? 1 : 0));
                         remaining.sort((a, b) => {
-                            const nd = (b.isNative ? 1 : 0) - (a.isNative ? 1 : 0);
+                            const nd = nativeRank(b) - nativeRank(a);
                             if (nd !== 0) return nd;
                             return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
                         });
                         const replacement = {
                             token: remaining[0].token.trim(),
-                            role: this.normalizeRole(remaining[0].role || (record && record.role), 'waiter'),
-                            isNative: Boolean(remaining[0].isNative)
+                            role: this.normalizeRole(remaining[0].role || (record && record.role), 'waiter')
                         };
+                        if (typeof remaining[0].isNative === 'boolean') {
+                            replacement.isNative = remaining[0].isNative;
+                        }
                         await docRef.set({ staffTokens: { [u]: replacement } }, { merge: true });
                     } else if (deleteSentinel) {
                         await this.deleteStoreStaffTokenFromFirestore(prevStoreName, u, db, admin);
@@ -3186,10 +3255,11 @@ module.exports = {
         let maxLastSeen = Number(user.lastSeen) || 0;
         let latestSocketId = null;
         let latestSocketSeen = -1;
-        let anyNative = false;
+        let anyNativeTrue = false;
+        let anyNativeUndefined = false;
         let anyAndroid = false;
         let chosenToken = null;
-        let chosenTokenNative = false;
+        let chosenTokenNativeRank = -1;
         let chosenTokenSeen = -1;
 
         for (const s of sessions) {
@@ -3201,8 +3271,9 @@ module.exports = {
             }
             const seen = Number(s.lastSeen) || 0;
             if (seen > maxLastSeen) maxLastSeen = seen;
-            if (s.isNative) anyNative = true;
-            if (s.isAndroid || s.isNative) anyAndroid = true;
+            if (s.isNative === true) anyNativeTrue = true;
+            else if (s.isNative === undefined) anyNativeUndefined = true;
+            if (s.isAndroid || s.isNative === true) anyAndroid = true;
 
             const activeSids = Array.isArray(s.socketIds) ? s.socketIds.filter(Boolean) : (s.socketId ? [s.socketId] : []);
             if (activeSids.length > 0 && seen >= latestSocketSeen) {
@@ -3211,10 +3282,10 @@ module.exports = {
             }
 
             if (typeof s.fcmToken === 'string' && s.fcmToken.trim()) {
-                const tokNative = Boolean(s.isNative);
-                if (!chosenToken || (tokNative && !chosenTokenNative) || (tokNative === chosenTokenNative && seen >= chosenTokenSeen)) {
+                const tokRank = s.isNative === true ? 2 : (s.isNative === undefined ? 1 : 0);
+                if (!chosenToken || tokRank > chosenTokenNativeRank || (tokRank === chosenTokenNativeRank && seen >= chosenTokenSeen)) {
                     chosenToken = s.fcmToken.trim();
-                    chosenTokenNative = tokNative;
+                    chosenTokenNativeRank = tokRank;
                     chosenTokenSeen = seen;
                 }
             }
@@ -3223,7 +3294,7 @@ module.exports = {
         user.status = bestStatus;
         user.lastSeen = maxLastSeen || Date.now();
         user.socketId = latestSocketId;
-        user.isNative = anyNative;
+        user.isNative = anyNativeTrue ? true : (anyNativeUndefined ? undefined : false);
         user.isAndroid = anyAndroid;
         if (chosenToken !== null) {
             user.fcmToken = chosenToken;
@@ -3242,7 +3313,7 @@ module.exports = {
         deviceKey,
         fcmToken = null,
         status = 'online',
-        isNative = false,
+        isNative = undefined,
         isAndroid = false,
         platform = 'unknown',
         store = null,
@@ -3266,8 +3337,8 @@ module.exports = {
                 lastSeen: now,
                 isHydratedForRing: false,
                 isRinging: false,
-                isNative: Boolean(isNative),
-                isAndroid: Boolean(isAndroid || isNative),
+                isNative: typeof isNative === 'boolean' ? isNative : undefined,
+                isAndroid: Boolean(isAndroid || isNative === true),
                 ringStartTime: undefined,
                 ringExpiresAt: undefined,
                 alarmReceived: false,
@@ -3283,7 +3354,10 @@ module.exports = {
                 sessions: {},
                 deviceLastPushTime: {},
                 deviceRetryCount: {},
-                deviceAlarmAcked: {}
+                deviceAlarmAcked: {},
+                devicePushAcked: {},
+                deviceFallbackLogged: {},
+                deviceMaxRetriesLogged: {}
             };
             activeUsers[key] = user;
         } else {
@@ -3293,6 +3367,9 @@ module.exports = {
             if (!isPlainObject(user.deviceLastPushTime)) user.deviceLastPushTime = {};
             if (!isPlainObject(user.deviceRetryCount)) user.deviceRetryCount = {};
             if (!isPlainObject(user.deviceAlarmAcked)) user.deviceAlarmAcked = {};
+            if (!isPlainObject(user.devicePushAcked)) user.devicePushAcked = {};
+            if (!isPlainObject(user.deviceFallbackLogged)) user.deviceFallbackLogged = {};
+            if (!isPlainObject(user.deviceMaxRetriesLogged)) user.deviceMaxRetriesLogged = {};
             if (!wasRinging) {
                 this.clearUserRingingState(user);
             }
@@ -3334,13 +3411,24 @@ module.exports = {
         }
 
         const existingNativeProtected = Boolean(
-            (existingSess && existingSess.isNative && (!resolvedToken || !existingSess.fcmToken || existingSess.fcmToken === resolvedToken)) ||
-            (persistedDev && persistedDev.isNative && (!resolvedToken || !persistedDev.token || persistedDev.token === resolvedToken)) ||
+            (existingSess && existingSess.isNative === true && (deviceKey.startsWith('dev:') || !resolvedToken || !existingSess.fcmToken || existingSess.fcmToken === resolvedToken)) ||
+            (persistedDev && persistedDev.isNative === true && (deviceKey.startsWith('dev:') || !resolvedToken || !persistedDev.token || persistedDev.token === resolvedToken)) ||
             (resolvedToken && this.findNativeFlagForToken(store, username, resolvedToken))
         );
-        const resolvedSessionIsNative = (isNative !== undefined ? Boolean(isNative) : false) || existingNativeProtected;
-        const resolvedSessionIsAndroid = (isAndroid !== undefined ? Boolean(isAndroid) : false) || resolvedSessionIsNative || Boolean((existingSess && existingSess.isAndroid) || (persistedDev && persistedDev.isAndroid));
-        const resolvedSessionPlatform = (resolvedSessionIsNative && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
+        let resolvedSessionIsNative;
+        if (isNative === true || existingNativeProtected) {
+            resolvedSessionIsNative = true;
+        } else if (isNative === false) {
+            resolvedSessionIsNative = false;
+        } else if (existingSess && typeof existingSess.isNative === 'boolean') {
+            resolvedSessionIsNative = existingSess.isNative;
+        } else if (persistedDev && typeof persistedDev.isNative === 'boolean') {
+            resolvedSessionIsNative = persistedDev.isNative;
+        } else {
+            resolvedSessionIsNative = undefined;
+        }
+        const resolvedSessionIsAndroid = (isAndroid !== undefined ? Boolean(isAndroid) : false) || (resolvedSessionIsNative === true) || Boolean((existingSess && existingSess.isAndroid) || (persistedDev && persistedDev.isAndroid));
+        const resolvedSessionPlatform = (resolvedSessionIsNative === true && (!platform || platform === 'unknown' || platform === 'web-android' || platform === 'web-mobile'))
             ? ((existingSess && existingSess.platform && existingSess.platform.startsWith('native')) ? existingSess.platform : 'native-android')
             : ((platform && platform !== 'unknown') ? platform : ((existingSess && existingSess.platform) || (persistedDev && persistedDev.platform) || 'unknown'));
 
@@ -3390,6 +3478,9 @@ module.exports = {
         user.retryCount = 0;
         user.deviceRetryCount = {};
         user.deviceAlarmAcked = {};
+        user.devicePushAcked = {};
+        user.deviceFallbackLogged = {};
+        user.deviceMaxRetriesLogged = {};
         if (isPlainObject(user.sessions)) {
             Object.values(user.sessions).forEach((s) => {
                 if (s) s.alarmReceived = false;
@@ -3436,12 +3527,18 @@ module.exports = {
                 role || (devRecord && devRecord.role) || (tokenData && tokenData.role) || (targetList[0] && targetList[0].role),
                 'waiter'
             );
-            const anyNative = Boolean(
-                targetList.some(pt => Boolean(pt.isNative)) ||
+            const anyNativeTrue = Boolean(
+                targetList.some(pt => pt.isNative === true) ||
                 nativeDev ||
-                (tokenData && tokenData.isNative)
+                (tokenData && tokenData.isNative === true)
             );
-            const anyAndroid = Boolean(anyNative || devEntries.some(d => Boolean(d.isAndroid)));
+            const anyNativeUndefined = Boolean(
+                targetList.some(pt => pt.isNative === undefined) ||
+                devEntries.some(d => d && d.token && d.isNative === undefined) ||
+                (tokenData && tokenData.token && tokenData.isNative === undefined)
+            );
+            const resolvedHydratedIsNative = anyNativeTrue ? true : (anyNativeUndefined ? undefined : false);
+            const anyAndroid = Boolean(anyNativeTrue || devEntries.some(d => Boolean(d.isAndroid)));
             const firstToken = (targetList[0] && targetList[0].fcmToken)
                 || (firstTokenDev && firstTokenDev.token)
                 || (tokenData && tokenData.token)
@@ -3465,14 +3562,17 @@ module.exports = {
                 lastSeen: persistedLastSeen,
                 isHydratedForRing: true,
                 isRinging: false,
-                isNative: anyNative,
+                isNative: resolvedHydratedIsNative,
                 isAndroid: anyAndroid,
                 dutyStatus: (devRecord && devRecord.dutyStatus) || 'on_duty',
                 dutyReason: (devRecord && devRecord.dutyReason) || null,
                 sessions: {},
                 deviceLastPushTime: {},
                 deviceRetryCount: {},
-                deviceAlarmAcked: {}
+                deviceAlarmAcked: {},
+                devicePushAcked: {},
+                deviceFallbackLogged: {},
+                deviceMaxRetriesLogged: {}
             };
             activeUsers[key] = user;
         }
@@ -3494,6 +3594,9 @@ module.exports = {
         user.deviceLastPushTime = {};
         user.deviceRetryCount = {};
         user.deviceAlarmAcked = {};
+        user.devicePushAcked = {};
+        user.deviceFallbackLogged = {};
+        user.deviceMaxRetriesLogged = {};
         Object.values(user.sessions).forEach((s) => {
             if (s) {
                 s.alarmReceived = false;
@@ -3818,15 +3921,21 @@ module.exports = {
             force = false,
             excludeSocketId = null,
             io = null,
-            now = Date.now()
+            now = Date.now(),
+            logContext = null
         } = options;
 
         const key = `${storeName}_${username}`;
         const activeUser = (activeUsers && activeUsers[key]) ? activeUsers[key] : null;
+        const logSkip = (reason, extra = '') => {
+            if (!logContext) return;
+            console.log(`⏭️ [PUSH SKIP][${logContext}] store=${storeName} user=${username} reason=${reason}${extra ? ` ${extra}` : ''}`);
+        };
 
         if (respectDuty && !force) {
             const duty = this.evaluateUserDutyState(store, username, activeUser, now);
             if (isDirectCall ? !duty.canReceiveDirectAlarm : !duty.canReceiveBroadcastPush) {
+                logSkip(`duty_blocked(${duty.dutyStatus}:${duty.dutyReason || 'none'})`);
                 return [];
             }
         }
@@ -3843,7 +3952,7 @@ module.exports = {
                 if (!anyConnected) return false;
             }
             const lastSeen = Number(session.lastSeen) || 0;
-            const graceMs = session.isNative ? 30000 : ONLINE_DEVICE_GRACE_MS;
+            const graceMs = session.isNative === true ? 30000 : ONLINE_DEVICE_GRACE_MS;
             if (lastSeen > 0 && (now - lastSeen) > graceMs) {
                 return false;
             }
@@ -3860,9 +3969,18 @@ module.exports = {
         if (isMultiDevicePushDisabled()) {
             const legacy = (store.staffTokens && store.staffTokens[username]) ? store.staffTokens[username] : null;
             const token = (legacy && legacy.token) || (activeUser && activeUser.fcmToken) || null;
-            if (!token || typeof token !== 'string' || !token.trim()) return [];
-            if (respectDeviceOnline && activeUser && activeUser.status === 'online') return [];
-            if (excludeSocketId && activeUser && activeUser.socketId === excludeSocketId) return [];
+            if (!token || typeof token !== 'string' || !token.trim()) {
+                logSkip('no_fcm_token(single_mode)');
+                return [];
+            }
+            if (respectDeviceOnline && activeUser && activeUser.status === 'online') {
+                logSkip('user_online(single_mode)');
+                return [];
+            }
+            if (excludeSocketId && activeUser && activeUser.socketId === excludeSocketId) {
+                logSkip('excluded_sender_socket(single_mode)');
+                return [];
+            }
             return [{
                 fcmToken: token.trim(),
                 role: this.normalizeRole((legacy && legacy.role) || (activeUser && activeUser.role), 'waiter'),
@@ -3891,6 +4009,14 @@ module.exports = {
             return null;
         };
 
+        const mergeNativeFlag = (currentVal, incomingVal) => {
+            if (currentVal === true || incomingVal === true) return true;
+            if (currentVal === undefined || incomingVal === undefined) {
+                return (currentVal === false || incomingVal === false) ? false : undefined;
+            }
+            return false;
+        };
+
         if (record && isPlainObject(record.devices)) {
             Object.entries(record.devices).forEach(([devKey, dev]) => {
                 if (!dev || typeof dev.token !== 'string' || !dev.token.trim()) return;
@@ -3899,7 +4025,7 @@ module.exports = {
                 candidatesByToken.set(cleanTok, {
                     fcmToken: cleanTok,
                     role: this.normalizeRole(dev.role || record.role, 'waiter'),
-                    isNative: dev.isNative,
+                    isNative: mergeNativeFlag(dev.isNative, session ? session.isNative : undefined),
                     store: storeName,
                     username,
                     deviceKey: devKey,
@@ -3924,6 +4050,7 @@ module.exports = {
             } else {
                 const existing = candidatesByToken.get(cleanTok);
                 if (!existing.session) existing.session = sess;
+                existing.isNative = mergeNativeFlag(existing.isNative, sess.isNative);
             }
         });
 
@@ -3936,19 +4063,27 @@ module.exports = {
                 candidatesByToken.set(cleanTok, {
                     fcmToken: cleanTok,
                     role: this.normalizeRole(legacy.role, 'waiter'),
-                    isNative: legacy.isNative,
+                    isNative: mergeNativeFlag(legacy.isNative, session ? session.isNative : undefined),
                     store: storeName,
                     username,
                     deviceKey: legacyDevKey,
                     session
                 });
+            } else if (legacy.isNative === true) {
+                candidatesByToken.get(cleanTok).isNative = true;
             }
+        }
+
+        if (candidatesByToken.size === 0) {
+            logSkip('no_fcm_token');
+            return [];
         }
 
         const targets = [];
         for (const candidate of candidatesByToken.values()) {
             const sess = candidate.session;
             if (excludeSocketId && sessionContainsSocket(sess, excludeSocketId)) {
+                logSkip('excluded_sender_socket', `device=${candidate.deviceKey}`);
                 continue;
             }
             if (respectDeviceOnline && isSessionCurrentlyOnline(sess)) {
@@ -3958,6 +4093,7 @@ module.exports = {
                 );
                 if (!allowUnackedOnlineDevices || devAcked) {
                     // Φιμώνουμε ΜΟΝΟ τη συγκεκριμένη συσκευή που είναι ενεργά online (και έχει επιβεβαιώσει αν πέρασε το fallback grace) — ΠΟΤΕ τις άλλες συσκευές του χρήστη!
+                    logSkip(devAcked ? 'device_online_acked' : 'device_online_grace', `device=${candidate.deviceKey} status=${sess ? sess.status : 'unknown'} isNative=${String(candidate.isNative)}`);
                     continue;
                 }
             }
@@ -4150,12 +4286,27 @@ module.exports = {
     },
 
     sendPushNotification(target, title, body, dataPayload = { type: "alarm" }, YOUR_DOMAIN, admin, ttlSeconds = undefined, cleanupContext = null) {
-        if (!target || typeof target.fcmToken !== 'string' || !target.fcmToken.trim()) return;
-        if (!admin || typeof admin.messaging !== 'function') return;
-        if (Array.isArray(admin.apps) && admin.apps.length === 0) return;
+        const safeDataPayload = (dataPayload && typeof dataPayload === 'object') ? dataPayload : { type: "alarm" };
+        const logStore = (cleanupContext && cleanupContext.storeName) || (target && target.store) || safeDataPayload.targetStore || 'unknown';
+        const logUser = (cleanupContext && cleanupContext.username) || (target && target.username) || safeDataPayload.targetUser || 'unknown';
+        const logDev = (cleanupContext && cleanupContext.deviceKey) || (target && target.deviceKey) || safeDataPayload.deviceKey || 'default';
+        const logType = safeDataPayload.type || 'alarm';
+
+        if (!target || typeof target.fcmToken !== 'string' || !target.fcmToken.trim()) {
+            console.warn(`⚠️ [PUSH SKIP] reason=missing_token store=${logStore} user=${logUser} device=${logDev} type=${logType}`);
+            return;
+        }
+        if (!admin || typeof admin.messaging !== 'function') {
+            console.warn(`⚠️ [PUSH SKIP] reason=firebase_admin_unavailable store=${logStore} user=${logUser} device=${logDev} type=${logType}`);
+            return;
+        }
+        if (Array.isArray(admin.apps) && admin.apps.length === 0) {
+            console.warn(`⚠️ [PUSH SKIP] reason=firebase_not_initialized store=${logStore} user=${logUser} device=${logDev} type=${logType}`);
+            return;
+        }
 
         const fcmToken = target.fcmToken.trim();
-        const safeDataPayload = (dataPayload && typeof dataPayload === 'object') ? dataPayload : { type: "alarm" };
+        const tokenTail = fcmToken.length > 8 ? `...${fcmToken.slice(-8)}` : '***';
         const parsedTtl = (ttlSeconds !== undefined && ttlSeconds !== null) ? Number(ttlSeconds) : NaN;
         const defaultTtlSeconds = safeDataPayload.type === 'info' ? 3600 : ALARM_PUSH_TTL_SECONDS;
         const resolvedTtlSeconds = (Number.isFinite(parsedTtl) && parsedTtl > 0)
@@ -4270,16 +4421,22 @@ module.exports = {
 
         try {
             const messagingInstance = admin.messaging();
-            if (!messagingInstance || typeof messagingInstance.send !== 'function') return;
+            if (!messagingInstance || typeof messagingInstance.send !== 'function') {
+                console.warn(`⚠️ [PUSH SKIP] reason=messaging_instance_unavailable store=${logStore} user=${logUser} role=${targetRole} device=${logDev} type=${normalizedData.type}`);
+                return;
+            }
+            const pushMode = isWebPush ? 'webpush' : 'native';
             Promise.resolve(messagingInstance.send(msg)).catch(e => {
-                const errCode = (e && (e.code || (e.errorInfo && e.errorInfo.code))) || '';
-                console.log("Push Error:", errCode ? `[${errCode}]` : "", e && e.message ? e.message : e);
+                const errCode = (e && (e.code || (e.errorInfo && e.errorInfo.code))) || 'unknown';
+                const errMsg = (e && e.message) ? e.message : String(e);
+                console.error(`❌ [PUSH FAILED] store=${logStore} user=${logUser} role=${targetRole} device=${logDev} mode=${pushMode} isNative=${String(target.isNative)} type=${normalizedData.type} token=${tokenTail} code=[${errCode}] msg=${errMsg}`);
                 if (invalidTokenCodes.has(errCode)) {
                     this.cleanupInvalidPushToken(target, fcmToken, admin, cleanupContext);
                 }
             });
         } catch (e) {
-            console.log("Push Error:", e && e.message ? e.message : e);
+            const errCode = (e && (e.code || (e.errorInfo && e.errorInfo.code))) || 'sync_error';
+            console.error(`❌ [PUSH FAILED] store=${logStore} user=${logUser} role=${targetRole} device=${logDev} mode=${isWebPush ? 'webpush' : 'native'} isNative=${String(target.isNative)} type=${normalizedData.type} token=${tokenTail} code=[${errCode}] msg=${e && e.message ? e.message : e}`);
         }
     },
 
@@ -4347,13 +4504,14 @@ module.exports = {
                     respectDuty: true,
                     excludeSocketId,
                     io,
-                    now
+                    now,
+                    logContext: 'notifyAdmin'
                 });
                 if (targets.length === 0) return;
 
                 const key = `${storeName}_${username}`;
-                // Ενυδάτωση offline (>1h / post-restart) on-duty staff ώστε να τρέχει το bounded retry loop, το /api/ack-alarm & το ring-bell στο reconnect
-                if (!activeUsers[key]) {
+                // Ενυδάτωση offline (>1h / post-restart) ή μη-ringing on-duty staff ώστε να τρέχει το bounded retry loop, το /api/ack-alarm & το ring-bell στο reconnect
+                if (!activeUsers[key] || !activeUsers[key].isRinging) {
                     const hydrated = this.hydrateRingingStaffUser(activeUsers, {
                         storeName,
                         store,

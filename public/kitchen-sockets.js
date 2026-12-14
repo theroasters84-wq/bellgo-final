@@ -17,8 +17,6 @@ export function initKitchenSockets(App, userData) {
     socket.on('connect', () => {
         document.getElementById('connDot').style.background = '#00E676';
         const devMeta = PushNotifications.getDeviceMeta();
-        // ✅ NEW: Send Status Immediately on Connect
-        socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
         socket.emit('join-store', { 
             storeName: userData.store, 
@@ -33,6 +31,7 @@ export function initKitchenSockets(App, userData) {
         });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         if (App && typeof App.syncPushToken === 'function') {
             App.syncPushToken({ silent: true });
         }
@@ -68,6 +67,7 @@ export function initKitchenSockets(App, userData) {
         socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
 
@@ -287,13 +287,18 @@ export function initKitchenSockets(App, userData) {
     });
 
     socket.on('ring-bell', (data) => {
-        socket.emit('alarm-received'); // ✅ Emit received
-
-        // ✅ FIX: Ensure alert.mp3 plays (Fallback if AudioEngine missing)
+        // ✅ FIX: Ensure alert.mp3 plays (Fallback if AudioEngine missing) and only ACK if foreground+audible
         if(window.AudioEngine) {
-            window.AudioEngine.triggerAlarm(data ? data.source : null);
+            const audioPromise = window.AudioEngine.triggerAlarm(data ? data.source : null);
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
         } else {
-            new Audio('/alert.mp3').play().catch(e => console.error("Audio Play Error:", e));
+            const audioPromise = new Audio('/alert.mp3').play()
+                .then(() => ({ audioPlaying: true }))
+                .catch(e => {
+                    console.error("Audio Play Error:", e);
+                    return { audioPlaying: false };
+                });
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
         }
 
         // ✅ SHOW OVERLAY INFO ONLY IF LOCKED

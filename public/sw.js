@@ -1,13 +1,19 @@
 /* -----------------------------------------------------------
    1. IMPORTS (Firebase v10.7.1 Compat — aligned with Frontend SDK)
 ----------------------------------------------------------- */
-importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js');
-importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js');
+let firebaseCompatLoaded = false;
+try {
+  importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js');
+  importScripts('https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js');
+  firebaseCompatLoaded = typeof firebase !== 'undefined';
+} catch (swImportErr) {
+  console.warn('[sw.js] Firebase compat import failed — raw push fallback active:', swImportErr);
+}
 
 /* -----------------------------------------------------------
-   2. CONFIGURATION & CACHE (V1.2)
+   2. CONFIGURATION & CACHE (V1.3)
 ----------------------------------------------------------- */
-const CACHE_NAME = 'bellgo-v1.2';
+const CACHE_NAME = 'bellgo-v1.3';
 const ASSETS_TO_CACHE = [
   '/manage/login.html',
   '/manage/premium.html',
@@ -40,26 +46,92 @@ const ASSETS_TO_CACHE = [
 /* -----------------------------------------------------------
    3. FIREBASE INITIALIZATION
 ----------------------------------------------------------- */
-if (!firebase.apps.length) {
-  firebase.initializeApp({
-    apiKey: "AIzaSyBDOAlwLn4P5PMlwkg_Hms6-4f9fEcBKn8",
-    projectId: "bellgo-5dbe5",
-    messagingSenderId: "799314495253",
-    appId: "1:799314495253:web:baf6852f2a065c3a2e8b1c",
-    storageBucket: "bellgo-5dbe5.firebasestorage.app"
+let messaging = null;
+if (firebaseCompatLoaded) {
+  try {
+    if (!firebase.apps.length) {
+      firebase.initializeApp({
+        apiKey: "AIzaSyBDOAlwLn4P5PMlwkg_Hms6-4f9fEcBKn8",
+        projectId: "bellgo-5dbe5",
+        messagingSenderId: "799314495253",
+        appId: "1:799314495253:web:baf6852f2a065c3a2e8b1c",
+        storageBucket: "bellgo-5dbe5.firebasestorage.app"
+      });
+    }
+    messaging = firebase.messaging();
+  } catch (swInitErr) {
+    console.warn('[sw.js] Firebase messaging init failed — raw push fallback active:', swInitErr);
+    messaging = null;
+  }
+}
+
+/* -----------------------------------------------------------
+   4. BACKGROUND HANDLER + RAW PUSH FALLBACK (iOS/Android/Desktop Safe)
+----------------------------------------------------------- */
+const handledPushKeys = new Map();
+const PUSH_DEDUP_TTL_MS = 4000;
+
+function cleanupHandledPushKeys(now) {
+  for (const [k, ts] of handledPushKeys.entries()) {
+    if ((now - ts) > PUSH_DEDUP_TTL_MS) {
+      handledPushKeys.delete(k);
+    }
+  }
+}
+
+function getPushDedupKeys(payload) {
+  const keys = [];
+  if (!payload || typeof payload !== 'object') return keys;
+  const fcmId = payload.fcmMessageId || (payload.data && payload.data['google.c.a.c_id']);
+  if (fcmId) keys.push(`id:${String(fcmId)}`);
+  const data = (payload.data && typeof payload.data === 'object') ? payload.data : {};
+  const notif = (payload.notification && typeof payload.notification === 'object') ? payload.notification : {};
+  const sig = `sig:${data.type || ''}|${data.title || notif.title || ''}|${data.body || notif.body || ''}|${data.orderId || ''}|${data.targetUser || ''}|${data.deviceKey || ''}`;
+  keys.push(sig);
+  return keys;
+}
+
+function isPushAlreadyHandled(payload) {
+  const now = Date.now();
+  cleanupHandledPushKeys(now);
+  const keys = getPushDedupKeys(payload);
+  return keys.some((k) => {
+    const ts = handledPushKeys.get(k);
+    return ts !== undefined && (now - ts) <= PUSH_DEDUP_TTL_MS;
   });
 }
 
-const messaging = firebase.messaging();
+function markPushHandled(payload) {
+  const now = Date.now();
+  cleanupHandledPushKeys(now);
+  getPushDedupKeys(payload).forEach((k) => {
+    handledPushKeys.set(k, now);
+  });
+}
 
-/* -----------------------------------------------------------
-   4. BACKGROUND HANDLER (Push Notifications — iOS PWA Safe)
------------------------------------------------------------ */
-messaging.onBackgroundMessage(function(payload) {
-  console.log('[sw.js] Received background message ', payload);
+function ackAlarmIfNeeded(data) {
+  if (!data || !data.targetStore || !data.targetUser) {
+    return Promise.resolve();
+  }
+  const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+  const rawDeviceKey = (data.deviceKey && data.deviceKey !== 'null' && data.deviceKey !== 'undefined')
+    ? String(data.deviceKey).trim()
+    : '';
+  const deviceKeyParam = rawDeviceKey ? `&deviceKey=${encodeURIComponent(rawDeviceKey)}` : '';
+  const ackUrl = `/api/ack-alarm?store=${encodeURIComponent(data.targetStore)}&username=${encodeURIComponent(data.targetUser)}${deviceKeyParam}`;
+  return fetch(ackUrl, controller ? { signal: controller.signal } : undefined)
+    .catch(() => {})
+    .finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+    });
+}
 
-  const data = (payload && payload.data) ? payload.data : {};
-  const notif = (payload && payload.notification) ? payload.notification : {};
+function handlePushPayload(payload, sourceLabel) {
+  console.log(`[sw.js] Handling push (${sourceLabel}):`, payload);
+
+  const data = (payload && payload.data && typeof payload.data === 'object') ? payload.data : {};
+  const notif = (payload && payload.notification && typeof payload.notification === 'object') ? payload.notification : {};
   const title = data.title || notif.title || '🚨 BellGo!';
   const body = data.body || notif.body || 'Νέα ειδοποίηση';
   const url = data.url || '/manage/login.html';
@@ -98,6 +170,7 @@ messaging.onBackgroundMessage(function(payload) {
                   combinedText.includes('παραγγελ') ||
                   combinedText.includes('διανομ') ||
                   combinedText.includes('καλούν') ||
+                  combinedText.includes('κλήση') ||
                   combinedText.includes('alarm');
 
   if (isAlarm) {
@@ -115,22 +188,7 @@ messaging.onBackgroundMessage(function(payload) {
     });
 
     // ✅ Acknowledge Alarm inside Promise.all so SW stays alive until ACK completes (with safe timeout)
-    let ackPromise = Promise.resolve();
-    if (data.targetStore && data.targetUser) {
-      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
-      const rawDeviceKey = (data.deviceKey && data.deviceKey !== 'null' && data.deviceKey !== 'undefined')
-        ? String(data.deviceKey).trim()
-        : '';
-      const deviceKeyParam = rawDeviceKey ? `&deviceKey=${encodeURIComponent(rawDeviceKey)}` : '';
-      const ackUrl = `/api/ack-alarm?store=${encodeURIComponent(data.targetStore)}&username=${encodeURIComponent(data.targetUser)}${deviceKeyParam}`;
-      ackPromise = fetch(ackUrl, controller ? { signal: controller.signal } : undefined)
-        .catch(() => {})
-        .finally(() => {
-          if (timeoutId) clearTimeout(timeoutId);
-        });
-    }
-
+    const ackPromise = ackAlarmIfNeeded(data);
     return Promise.all([showAlarmPromise, ackPromise]);
   } else {
     // ✅ Normal / Info Notification (unique stacking tag so info pushes never overwrite alarms or each other)
@@ -144,6 +202,81 @@ messaging.onBackgroundMessage(function(payload) {
       data: { url: url, type: type, orderId: orderId }
     });
   }
+}
+
+if (messaging) {
+  messaging.onBackgroundMessage(function(payload) {
+    if (isPushAlreadyHandled(payload)) {
+      return Promise.resolve();
+    }
+    markPushHandled(payload);
+    return handlePushPayload(payload, 'fcm-bg');
+  });
+}
+
+// ✅ Raw Push Fallback: εγγυάται εμφάνιση ειδοποίησης ακόμα κι αν αποτύχει το Firebase compat SDK
+// ή αν το tab φαίνεται 'visible' αλλά είναι unfocused (π.χ. κατεβασμένη μπάρα ειδοποιήσεων Android / background window)
+self.addEventListener('push', function(event) {
+  let rawPayload = {};
+  try {
+    if (event.data) {
+      rawPayload = event.data.json();
+    }
+  } catch (jsonErr) {
+    try {
+      const txt = event.data ? event.data.text() : '';
+      rawPayload = txt ? { data: { title: '🚨 BellGo!', body: txt, type: 'alarm' } } : {};
+    } catch (txtErr) {
+      rawPayload = {};
+    }
+  }
+
+  if (!rawPayload || typeof rawPayload !== 'object') {
+    rawPayload = {};
+  }
+  if (!rawPayload.data && !rawPayload.notification && (rawPayload.title || rawPayload.body || rawPayload.type)) {
+    rawPayload = { data: rawPayload };
+  }
+
+  event.waitUntil((async () => {
+    if (!messaging) {
+      if (isPushAlreadyHandled(rawPayload)) return;
+      markPushHandled(rawPayload);
+      return handlePushPayload(rawPayload, 'raw-no-fcm');
+    }
+
+    // Μικρή αναμονή (350ms) ώστε το Firebase compat onBackgroundMessage να τρέξει πρώτο αν πρέπει
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    if (isPushAlreadyHandled(rawPayload)) {
+      return;
+    }
+
+    let clientsList = [];
+    try {
+      clientsList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    } catch (_) {
+      clientsList = [];
+    }
+
+    const hasFocusedVisibleClient = clientsList.some((c) => c && c.visibilityState === 'visible' && c.focused === true);
+    const hasVisibleClient = clientsList.some((c) => c && c.visibilityState === 'visible');
+
+    // Αν υπάρχει ενεργό, focused προσκήνιο, το χειρίζεται το onMessage της σελίδας χωρίς διπλή ειδοποίηση
+    if (hasFocusedVisibleClient) {
+      return;
+    }
+
+    // Αν το payload είχε native notification block και κανένα visible client, το Firebase compat SDK έδειξε ήδη την ειδοποίηση — στέλνουμε μόνο ACK
+    if (rawPayload.notification && !hasVisibleClient) {
+      const data = (rawPayload.data && typeof rawPayload.data === 'object') ? rawPayload.data : {};
+      markPushHandled(rawPayload);
+      return ackAlarmIfNeeded(data);
+    }
+
+    markPushHandled(rawPayload);
+    return handlePushPayload(rawPayload, hasVisibleClient ? 'raw-unfocused-fallback' : 'raw-bg-fallback');
+  })());
 });
 
 /* -----------------------------------------------------------
@@ -286,12 +419,14 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Παράκαμψη για cross-origin, API calls, Websockets, Firebase και Manifests
+  // Παράκαμψη για cross-origin, API calls, Websockets, Firebase, Service Workers και Manifests
   if (url.origin !== self.location.origin ||
       url.pathname.startsWith('/api/') ||
       url.pathname.includes('socket.io') ||
       url.pathname.includes('firebase') ||
       url.pathname.includes('manifest.json') ||
+      url.pathname.endsWith('/sw.js') ||
+      url.pathname.endsWith('/firebase-messaging-sw.js') ||
       event.request.method !== 'GET') {
     return;
   }

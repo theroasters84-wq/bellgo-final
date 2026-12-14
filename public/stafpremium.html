@@ -719,9 +719,7 @@
 
                 // ✅ NEW: Detect Background/Foreground State + Ανανέωση FCM Token στην επιστροφή
                 document.addEventListener('visibilitychange', () => {
-                    if (window.socket && window.socket.connected) {
-                        window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
-                    }
+                    PushNotifications.emitUserStatus(document.hidden ? 'background' : 'online', window.socket);
                     if (!document.hidden) {
                         App.updateStaffNotifSettingsBtn();
                         const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
@@ -737,9 +735,7 @@
                 });
 
                 window.addEventListener('pagehide', () => {
-                    if (window.socket && window.socket.connected) {
-                        window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
-                    }
+                    PushNotifications.emitUserStatus('background', window.socket);
                 });
 
                 // Load Language
@@ -934,33 +930,27 @@
                     const title = data.title || notif.title || '📞 ΣΕ ΚΑΛΟΥΝ!';
                     const body = data.body || notif.body || 'ΑΠΑΝΤΗΣΕ ΤΩΡΑ!';
                     const socketWasConnected = Boolean(window.socket && window.socket.connected);
+                    const isForeground = PushNotifications.isForegroundFocused();
 
-                    if (socketWasConnected) {
-                        window.socket.emit('alarm-received');
+                    let audioPromise = null;
+                    if (window.AudioEngine) {
+                        audioPromise = window.AudioEngine.triggerAlarm(title);
+                    } else {
+                        const audio = new Audio('/alert.mp3');
+                        audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(() => {
+                            App.showFallbackNotification(title, body, data.orderId);
+                            return { audioPlaying: false };
+                        });
+                        if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
+                    }
+
+                    if (socketWasConnected && isForeground) {
+                        PushNotifications.emitAlarmReceivedIfForeground(window.socket, audioPromise);
                     } else {
                         PushNotifications.sendHttpAlarmAck(data, userData.store, userData.name);
                         if (window.socket && !window.socket.connected) {
                             window.socket.connect();
                         }
-                    }
-
-                    if (window.AudioEngine) {
-                        const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                            ? window.AudioEngine.isActivelyRinging()
-                            : Boolean(window.AudioEngine.isRinging && (
-                                (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                                window.AudioEngine.synthInterval
-                            ));
-                        if (!isActivelyRinging) {
-                            window.AudioEngine.isRinging = false;
-                            window.AudioEngine.triggerAlarm(title);
-                        }
-                    } else {
-                        const audio = new Audio('/alert.mp3');
-                        audio.play().catch(() => {
-                            App.showFallbackNotification(title, body, data.orderId);
-                        });
-                        if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
                     }
 
                     const bell = document.getElementById('staffBellBtn');
@@ -970,8 +960,8 @@
                         bell.classList.add('ringing');
                     }
 
-                    // Διατήρηση συμπεριφοράς δόνησης σε ανοιχτό προσκήνιο: fallback notification μόνο αν είναι hidden ή κομμένο socket
-                    if (document.hidden || !socketWasConnected) {
+                    // Διατήρηση συμπεριφοράς δόνησης σε ανοιχτό προσκήνιο: fallback notification αν είναι hidden, κατεβασμένη μπάρα, Fake Lock ή κομμένο socket
+                    if (!isForeground || !socketWasConnected) {
                         App.showFallbackNotification(title, body, data.orderId);
                     }
                 }
@@ -1003,8 +993,6 @@
                 socket.on('connect', () => {
                     document.getElementById('connDot').style.background = '#00E676';
                     const devMeta = PushNotifications.getDeviceMeta();
-                    // ✅ NEW: Send Status Immediately on Connect
-                    socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: devMeta.deviceId });
 
                     socket.emit('join-store', { 
                         storeName: userData.store, 
@@ -1019,6 +1007,7 @@
                     });
                     PushNotifications.flushPendingToken(socket);
                     ShiftDuty.flushPendingStatus(socket);
+                    PushNotifications.flushPendingUserStatus(socket);
                     if (App && typeof App.syncPushToken === 'function') {
                         App.syncPushToken({ silent: true });
                     }
@@ -1056,23 +1045,14 @@
                         App.justPaid = false;
                         return;
                     }
-                    socket.emit('alarm-received'); // ✅ Emit received
-                    // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
+                    // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine, and only ACK if foreground+audible
                     if(window.AudioEngine) {
-                        const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                            ? window.AudioEngine.isActivelyRinging()
-                            : Boolean(window.AudioEngine.isRinging && (
-                                (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                                window.AudioEngine.synthInterval
-                            ));
-                        if (!isActivelyRinging) {
-                            window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
-                            window.AudioEngine.triggerAlarm(data ? data.source : null);
-                        }
+                        const audioPromise = window.AudioEngine.triggerAlarm(data ? data.source : null);
+                        PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
                     } else {
                         // ✅ FIX: Try file, fallback to Synth if missing
                         const audio = new Audio('/alert.mp3');
-                        audio.play().catch(e => {
+                        const audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(e => {
                             console.error("Audio Play Error (Using Synth):", e);
                             try {
                                 const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -1090,7 +1070,9 @@
                                     osc.stop(ctx.currentTime + 0.5);
                                 }
                             } catch(err){}
+                            return { audioPlaying: false };
                         });
+                        PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
                         if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
                     }
                     const bell = document.getElementById('staffBellBtn');

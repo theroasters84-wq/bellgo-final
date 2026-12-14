@@ -186,7 +186,12 @@ const KeepAlive = {
                     return; // Είναι ήδη στο Fake Lock, άρα έκανε το σωστό! Δεν τον ενοχλούμε.
                 }
 
-                // ✅ Ήχος προειδοποίησης (Σαν κλήση) — χωρίς βίαιο reset αν ήδη χτυπάει ενεργά
+                // ✅ Ήχος προειδοποίησης (Σαν κλήση) — χωρίς να παρεμβαίνει σε πραγματικό alarm ή στο 12s throttle του AudioEngine
+                const hasActiveRealAlarm = Boolean(
+                    window.AudioEngine &&
+                    window.AudioEngine.isRinging &&
+                    !window.AudioEngine._isKeepAliveWarning
+                );
                 if (window.AudioEngine && window.AudioEngine.triggerAlarm) {
                     const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
                         ? window.AudioEngine.isActivelyRinging()
@@ -196,7 +201,7 @@ const KeepAlive = {
                         ));
                     if (!isActivelyRinging) {
                         window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
-                        window.AudioEngine.triggerAlarm();
+                        window.AudioEngine.triggerAlarm(null, { isWarning: true });
                     }
                 } else {
                     new Audio('/alert.mp3').play().catch(e => console.log("Fallback audio error", e));
@@ -206,35 +211,37 @@ const KeepAlive = {
                 const wrongLockTxt = lang === 'en' ? "🔔 WRONG LOCK" : "🔔 ΛΑΘΟΣ ΚΛΕΙΔΩΜΑ";
                 const stopSoundTxt = lang === 'en' ? "🔔 STOP SOUND (WRONG LOCK)" : "🔔 ΣΤΑΜΑΤΗΣΤΕ ΤΟΝ ΗΧΟ (ΛΑΘΟΣ ΚΛΕΙΔΩΜΑ)";
 
-                // Εμφάνιση του κουμπιού αποδοχής για να μπορέσει να το σταματήσει όταν επιστρέψει
+                // Εμφάνιση του κουμπιού αποδοχής (ΜΟΝΟ αν δεν υπάρχει ήδη ενεργό πραγματικό alarm)
                 const staffBell = document.getElementById('staffBellBtn');
                 const driverBell = document.getElementById('driverBellBtn');
                 const adminBell = document.getElementById('adminBellBtn');
                 
-                if (staffBell) { 
-                    staffBell.style.display = 'flex'; 
-                    staffBell.innerText = wrongLockTxt; 
-                    staffBell.classList.add('ringing'); 
-                } else if (driverBell) { 
-                    driverBell.style.display = 'flex'; 
-                    driverBell.innerText = wrongLockTxt; 
-                    driverBell.classList.add('ringing'); 
-                } else if (adminBell) {
-                    adminBell.style.display = 'flex'; 
-                    adminBell.innerText = wrongLockTxt; 
-                    adminBell.classList.add('ringing'); 
-                } else {
-                    let warnBtn = document.getElementById('warningStopBtn');
-                    if (!warnBtn) {
-                        warnBtn = document.createElement('button');
-                        warnBtn.id = 'warningStopBtn';
+                if (!hasActiveRealAlarm) {
+                    if (staffBell) { 
+                        staffBell.style.display = 'flex'; 
+                        staffBell.innerText = wrongLockTxt; 
+                        staffBell.classList.add('ringing'); 
+                    } else if (driverBell) { 
+                        driverBell.style.display = 'flex'; 
+                        driverBell.innerText = wrongLockTxt; 
+                        driverBell.classList.add('ringing'); 
+                    } else if (adminBell) {
+                        adminBell.style.display = 'flex'; 
+                        adminBell.innerText = wrongLockTxt; 
+                        adminBell.classList.add('ringing'); 
+                    } else {
+                        let warnBtn = document.getElementById('warningStopBtn');
+                        if (!warnBtn) {
+                            warnBtn = document.createElement('button');
+                            warnBtn.id = 'warningStopBtn';
+                            warnBtn.innerHTML = stopSoundTxt;
+                            warnBtn.style.cssText = "position:fixed; top:20px; left:50%; transform:translateX(-50%); background:#EF4444; color:white; border:none; padding:15px 30px; border-radius:30px; font-weight:bold; font-size:14px; z-index:40000; box-shadow:0 10px 30px rgba(239,68,68,0.5); cursor:pointer; animation:pulse 1s infinite alternate;";
+                            warnBtn.onclick = () => { if (window.AudioEngine) window.AudioEngine.stopAlarm(); warnBtn.style.display = 'none'; };
+                            document.body.appendChild(warnBtn);
+                        }
                         warnBtn.innerHTML = stopSoundTxt;
-                        warnBtn.style.cssText = "position:fixed; top:20px; left:50%; transform:translateX(-50%); background:#EF4444; color:white; border:none; padding:15px 30px; border-radius:30px; font-weight:bold; font-size:14px; z-index:40000; box-shadow:0 10px 30px rgba(239,68,68,0.5); cursor:pointer; animation:pulse 1s infinite alternate;";
-                        warnBtn.onclick = () => { if (window.AudioEngine) window.AudioEngine.stopAlarm(); warnBtn.style.display = 'none'; };
-                        document.body.appendChild(warnBtn);
+                        warnBtn.style.display = 'block';
                     }
-                    warnBtn.innerHTML = stopSoundTxt;
-                    warnBtn.style.display = 'block';
                 }
 
                 // Αν ΔΕΝ έχει Fake Lock και βγει / κλειδώσει την οθόνη

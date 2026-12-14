@@ -30,6 +30,7 @@ export function initDriverSockets(App, userData) {
         });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         if (App && typeof App.syncPushToken === 'function') {
             App.syncPushToken({ silent: true });
         }
@@ -55,6 +56,7 @@ export function initDriverSockets(App, userData) {
         socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role || 'driver', token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
         PushNotifications.flushPendingToken(socket);
         ShiftDuty.flushPendingStatus(socket);
+        PushNotifications.flushPendingUserStatus(socket);
         socket.emit('get-store-settings', { storeName: userData.store });
     }
     socket.on('disconnect', () => { document.getElementById('connDot').style.background = 'red'; });
@@ -146,29 +148,21 @@ export function initDriverSockets(App, userData) {
 
     // ✅ NEW: ALARM LISTENERS
     socket.on('ring-bell', (data) => {
-        socket.emit('alarm-received'); // ✅ Emit received
-
         if (App && typeof App.handleIncomingAlarm === 'function') {
-            App.handleIncomingAlarm(data || {});
+            const audioPromise = App.handleIncomingAlarm(data || {});
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
             return;
         }
 
         // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
+        let audioPromise = null;
         if(window.AudioEngine) {
-            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                ? window.AudioEngine.isActivelyRinging()
-                : Boolean(window.AudioEngine.isRinging && (
-                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                    window.AudioEngine.synthInterval
-                ));
-            if (!isActivelyRinging) {
-                window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
-                window.AudioEngine.triggerAlarm(data ? data.source : null);
-            }
+            audioPromise = window.AudioEngine.triggerAlarm(data ? data.source : null);
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
         } else {
             // ✅ FIX: Try file, fallback to Synth if missing
             const audio = new Audio('/alert.mp3');
-            audio.play().catch(e => {
+            audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(e => {
                 console.error("Audio Play Error (Using Synth):", e);
                 try {
                     const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -186,7 +180,9 @@ export function initDriverSockets(App, userData) {
                         osc.stop(ctx.currentTime + 0.5);
                     }
                 } catch(err){}
+                return { audioPlaying: false };
             });
+            PushNotifications.emitAlarmReceivedIfForeground(socket, audioPromise);
             if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
         }
         

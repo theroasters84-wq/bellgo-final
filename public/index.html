@@ -193,9 +193,7 @@
         let isAlarmActive = false;
 
         document.addEventListener('visibilitychange', () => {
-            if (socket && socket.connected) {
-                socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
-            }
+            PushNotifications.emitUserStatus(document.hidden ? 'background' : 'online', socket);
             if (document.hidden && isAlarmActive) {
                 console.log("⚠️ Screen off -> Auto Accept!");
                 App.acceptAlarm();
@@ -231,9 +229,10 @@
             }
 
             try {
+                const devMeta = PushNotifications.getDeviceMeta();
                 PushNotifications.checkPermission(
                     messaging,
-                    (token) => PushNotifications.syncToken({ username: userData.name, token: token, role: userData.role, isNative: !!window.Capacitor }),
+                    (token) => PushNotifications.syncToken({ username: userData.name, token: token, role: userData.role, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, platform: devMeta.platform, deviceId: devMeta.deviceId }),
                     false,
                     { serviceWorkerRegistration: reg, onActionPerformed: () => App.triggerAlarmScreen() }
                 );
@@ -309,9 +308,10 @@
                 socket.on('connect', () => {
                     document.getElementById('connDot').style.background = '#00E676';
                     const devMeta = PushNotifications.getDeviceMeta();
-                    const isNative = !!window.Capacitor;
-                    socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
+                    socket.emit('join-store', { storeName: userData.store, username: userData.name, role: userData.role, token: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token'), deviceId: devMeta.deviceId, platform: devMeta.platform, isNative: devMeta.isNative, isAndroid: devMeta.isAndroid, status: document.hidden ? 'background' : 'online' });
                     PushNotifications.flushPendingToken(socket);
+                    ShiftDuty.flushPendingStatus(socket);
+                    PushNotifications.flushPendingUserStatus(socket);
                 });
 
                 socket.on('duty-status-update', (data) => {

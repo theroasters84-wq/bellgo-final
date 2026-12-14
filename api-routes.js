@@ -444,13 +444,12 @@ module.exports = function(context) {
             const t = activeUsers[key];
             if (t) {
                 if (deviceKey) {
-                    if (!t.deviceAlarmAcked || typeof t.deviceAlarmAcked !== 'object') {
-                        t.deviceAlarmAcked = {};
+                    // Το /api/ack-alarm προέρχεται από SW Push delivery (όχι από ενεργό foreground socket),
+                    // οπότε καταγράφουμε push delivery χωρίς να φιμώνουμε τα bounded retries μέχρι το alarm-accepted.
+                    if (!t.devicePushAcked || typeof t.devicePushAcked !== 'object') {
+                        t.devicePushAcked = {};
                     }
-                    t.deviceAlarmAcked[deviceKey] = true;
-                    if (t.sessions && t.sessions[deviceKey]) {
-                        t.sessions[deviceKey].alarmReceived = true;
-                    }
+                    t.devicePushAcked[deviceKey] = true;
                 }
                 if (!t.alarmReceived || t.alarmFailed) {
                     t.alarmReceived = true;

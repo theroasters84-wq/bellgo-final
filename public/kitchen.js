@@ -259,9 +259,7 @@ window.App = {
 
     setupVisibilityListener: () => {
         document.addEventListener('visibilitychange', () => {
-            if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
-            }
+            PushNotifications.emitUserStatus(document.hidden ? 'background' : 'online', window.socket);
             if (!document.hidden) {
                 const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
                 const staleSync = !App._lastTokenSyncAt || (Date.now() - App._lastTokenSyncAt) > 10 * 60 * 1000;
@@ -276,9 +274,7 @@ window.App = {
         });
 
         window.addEventListener('pagehide', () => {
-            if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
-            }
+            PushNotifications.emitUserStatus('background', window.socket);
         });
     },
 
@@ -387,9 +383,22 @@ window.App = {
             const title = data.title || notif.title || 'ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ 👨‍🍳';
             const body = data.body || notif.body || 'Πατήστε για προβολή';
             const socketWasConnected = Boolean(window.socket && window.socket.connected);
+            const isForeground = PushNotifications.isForegroundFocused();
 
-            if (socketWasConnected) {
-                window.socket.emit('alarm-received');
+            let audioPromise = null;
+            if (window.AudioEngine) {
+                audioPromise = window.AudioEngine.triggerAlarm(title);
+            } else {
+                const audio = new Audio('/alert.mp3');
+                audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(() => {
+                    App.showFallbackNotification(title, body, data.orderId);
+                    return { audioPlaying: false };
+                });
+                if (navigator.vibrate) navigator.vibrate([1000, 500, 1000]);
+            }
+
+            if (socketWasConnected && isForeground) {
+                PushNotifications.emitAlarmReceivedIfForeground(window.socket, audioPromise);
             } else {
                 PushNotifications.sendHttpAlarmAck(data, userData.store, userData.name);
                 if (window.socket && !window.socket.connected) {
@@ -397,26 +406,7 @@ window.App = {
                 }
             }
 
-            if (window.AudioEngine) {
-                const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                    ? window.AudioEngine.isActivelyRinging()
-                    : Boolean(window.AudioEngine.isRinging && (
-                        (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                        window.AudioEngine.synthInterval
-                    ));
-                if (!isActivelyRinging) {
-                    window.AudioEngine.isRinging = false;
-                    window.AudioEngine.triggerAlarm(title);
-                }
-            } else {
-                const audio = new Audio('/alert.mp3');
-                audio.play().catch(() => {
-                    App.showFallbackNotification(title, body, data.orderId);
-                });
-                if (navigator.vibrate) navigator.vibrate([1000, 500, 1000]);
-            }
-
-            if (document.hidden || !socketWasConnected) {
+            if (!isForeground || !socketWasConnected) {
                 App.showFallbackNotification(title, body, data.orderId);
             }
         }

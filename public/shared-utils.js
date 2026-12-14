@@ -914,13 +914,95 @@ export const PushNotifications = {
 
     isAndroidWebView: () => {
         const ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+        let storedNative = false;
+        try {
+            storedNative = localStorage.getItem('bellgo_is_native') === 'true';
+        } catch (e) {}
+        if (storedNative) return true;
+        const hasNativeBridge = Boolean(
+            typeof window !== 'undefined' &&
+            (window.Android || window.AndroidInterface || window.AndroidBridge || window.NativeBridge || window.BellGoNative || window.BellGoAndroid || window.ReactNativeWebView)
+        );
+        if (hasNativeBridge) return true;
         if (!/Android/i.test(ua)) return false;
-        return /;\s*wv\)|\bwv\b/i.test(ua) ||
-            Boolean(typeof window !== 'undefined' && (window.Android || window.AndroidInterface || window.BellGoNative || window.BellGoAndroid));
+        return /;\s*wv\)|\bwv\b/i.test(ua) || (/Version\/\d+\.\d+/i.test(ua) && /Chrome\//i.test(ua));
     },
 
     isNativeDevice: () => {
         return PushNotifications.isNativeCapacitor() || Boolean(typeof window !== 'undefined' && window.Capacitor) || PushNotifications.isAndroidWebView();
+    },
+
+    isFakeLockActive: () => {
+        if (typeof document === 'undefined') return false;
+        const fl = document.getElementById('fakeLockOverlay');
+        return Boolean(fl && fl.style.display === 'flex');
+    },
+
+    isForegroundFocused: () => {
+        if (typeof document === 'undefined') return true;
+        if (document.hidden) return false;
+        if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+        if (PushNotifications.isFakeLockActive()) return false;
+        return true;
+    },
+
+    emitAlarmReceivedIfForeground: (socket, audioResultPromise = null) => {
+        const targetSocket = socket || (typeof window !== 'undefined' ? window.socket : null);
+        if (!targetSocket || !targetSocket.connected) return;
+
+        // Native APK / WebView: 100% υφιστάμενη άμεση επιβεβαίωση
+        if (PushNotifications.isNativeDevice()) {
+            targetSocket.emit('alarm-received');
+            return;
+        }
+
+        // Background tab: ενημερώνουμε άμεσα τον server ότι είμαστε background και ΔΕΝ φιμώνουμε τα Push retries
+        if (typeof document !== 'undefined' && document.hidden) {
+            PushNotifications.emitUserStatus('background', targetSocket);
+            return;
+        }
+
+        // Κατεβασμένη μπάρα ειδοποιήσεων / unfocused window / Fake Lock: ΔΕΝ στέλνουμε πρόωρο alarm-received
+        if (!PushNotifications.isForegroundFocused()) {
+            return;
+        }
+
+        if (audioResultPromise && typeof audioResultPromise.then === 'function') {
+            Promise.resolve(audioResultPromise)
+                .then((res) => {
+                    if (res && res.audioPlaying && PushNotifications.isForegroundFocused() && targetSocket.connected) {
+                        targetSocket.emit('alarm-received');
+                    }
+                })
+                .catch(() => {});
+            return;
+        }
+
+        const audioBlocked = Boolean(typeof window !== 'undefined' && window.AudioEngine && window.AudioEngine._audioBlocked);
+        if (!audioBlocked) {
+            targetSocket.emit('alarm-received');
+        }
+    },
+
+    emitUserStatus: (status, socket = null) => {
+        if (typeof status !== 'string' || !status) return;
+        const payload = { status, deviceId: PushNotifications.getDeviceId() };
+        const targetSocket = socket || (typeof window !== 'undefined' ? window.socket : null);
+        if (targetSocket && targetSocket.connected) {
+            window.__bellgoPendingUserStatus = null;
+            targetSocket.emit('set-user-status', payload);
+        } else {
+            window.__bellgoPendingUserStatus = payload;
+        }
+    },
+
+    flushPendingUserStatus: (socket = null) => {
+        const targetSocket = socket || (typeof window !== 'undefined' ? window.socket : null);
+        if (window.__bellgoPendingUserStatus && targetSocket && targetSocket.connected) {
+            const payload = window.__bellgoPendingUserStatus;
+            window.__bellgoPendingUserStatus = null;
+            targetSocket.emit('set-user-status', payload);
+        }
     },
 
     isIPadDevice: () => {

@@ -94,9 +94,7 @@ window.App = {
 
         // ✅ Ανίχνευση Background / Foreground State + Ανανέωση FCM Token στην επιστροφή
         document.addEventListener('visibilitychange', () => {
-            if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', { status: document.hidden ? 'background' : 'online', deviceId: PushNotifications.getDeviceId() });
-            }
+            PushNotifications.emitUserStatus(document.hidden ? 'background' : 'online', window.socket);
             if (!document.hidden) {
                 App.updateDriverNotifSettingsBtn();
                 const hasCachedToken = Boolean((() => { try { return localStorage.getItem('fcm_token'); } catch (e) { return null; } })());
@@ -113,9 +111,7 @@ window.App = {
 
         // ✅ Άμεση δήλωση background σε pagehide (iOS / mobile switch to Google Maps)
         window.addEventListener('pagehide', () => {
-            if (window.socket && window.socket.connected) {
-                window.socket.emit('set-user-status', { status: 'background', deviceId: PushNotifications.getDeviceId() });
-            }
+            PushNotifications.emitUserStatus('background', window.socket);
         });
 
         // ✅ FIX: Κρύβουμε την "Πόρτα" (ΕΞΟΔΟΣ) από την κεντρική οθόνη μόνιμα με CSS
@@ -283,25 +279,18 @@ window.App = {
     handleIncomingAlarm: (data = {}) => {
         const source = (data && data.source) ? data.source : 'ΑΝΑΘΕΣΗ 🛵';
         const body = (data && data.location) ? data.location : 'ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ';
+        let audioPromise = null;
 
-        // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine
+        // ✅ FIX: Ensure alert.mp3 plays without resetting actively ringing AudioEngine (and upgrades KeepAlive warning safely)
         if (window.AudioEngine) {
-            const isActivelyRinging = typeof window.AudioEngine.isActivelyRinging === 'function'
-                ? window.AudioEngine.isActivelyRinging()
-                : Boolean(window.AudioEngine.isRinging && (
-                    (window.AudioEngine.alarmPlayer && !window.AudioEngine.alarmPlayer.paused && !window.AudioEngine.alarmPlayer.ended) ||
-                    window.AudioEngine.synthInterval
-                ));
-            if (!isActivelyRinging) {
-                window.AudioEngine.isRinging = false; // ✅ Safe recovery only if stuck/stopped
-                window.AudioEngine.triggerAlarm(source);
-            } else if (document.hidden) {
-                window.AudioEngine.sendNotification(source);
-            }
+            audioPromise = window.AudioEngine.triggerAlarm(source);
         } else {
             // ✅ FIX: Try file, fallback to Synth & Notification if missing/blocked
             const audio = new Audio('/alert.mp3');
-            audio.play().catch(e => {
+            if (!PushNotifications.isForegroundFocused()) {
+                App.showFallbackNotification(`🚨 ${source}`, body, data && data.orderId);
+            }
+            audioPromise = audio.play().then(() => ({ audioPlaying: true })).catch(e => {
                 console.error("Audio Play Error (Using Synth):", e);
                 let synthPlayed = false;
                 try {
@@ -323,14 +312,12 @@ window.App = {
                         }
                     }
                 } catch(err){}
-                if (!synthPlayed || document.hidden) {
+                if (!synthPlayed || !PushNotifications.isForegroundFocused()) {
                     App.showFallbackNotification(`🚨 ${source}`, body, data && data.orderId);
                 }
+                return { audioPlaying: synthPlayed };
             });
             if (navigator.vibrate) navigator.vibrate([1000, 500, 1000, 500, 2000]);
-            if (document.hidden) {
-                App.showFallbackNotification(`🚨 ${source}`, body, data && data.orderId);
-            }
         }
 
         // Εμφάνιση κουμπιού
@@ -349,6 +336,8 @@ window.App = {
             const text = document.getElementById('alarmText');
             if (text && data && data.source) text.innerText = data.source;
         }
+
+        return audioPromise;
     },
 
     handleForegroundPush: (payload) => {
@@ -368,24 +357,21 @@ window.App = {
         const isAlarm = type === 'alarm' || combined.includes('διανομ') || combined.includes('παραγγελ') || combined.includes('alarm');
 
         if (isAlarm) {
-            if (window.socket && window.socket.connected) {
-                window.socket.emit('alarm-received');
+            const socketWasConnected = Boolean(window.socket && window.socket.connected);
+            const isForeground = PushNotifications.isForegroundFocused();
+            const audioPromise = App.handleIncomingAlarm({ source: title, location: body, orderId: data.orderId, fromPush: true });
+
+            if (socketWasConnected && isForeground) {
+                PushNotifications.emitAlarmReceivedIfForeground(window.socket, audioPromise);
             } else {
-                // Socket εκτός σύνδεσης -> άμεσο HTTP ACK + επανασύνδεση
-                const targetStore = data.targetStore || userData.store;
-                const targetUser = data.targetUser || userData.name;
-                if (targetStore && targetUser) {
-                    const devParam = data.deviceKey ? `&deviceKey=${encodeURIComponent(data.deviceKey)}` : '';
-                    fetch(`/api/ack-alarm?store=${encodeURIComponent(targetStore)}&username=${encodeURIComponent(targetUser)}${devParam}`).catch(() => {});
-                }
+                // Socket εκτός σύνδεσης ή background/κατεβασμένη μπάρα/Fake Lock -> HTTP delivery ACK (χωρίς φίμωση retries)
+                PushNotifications.sendHttpAlarmAck(data, userData.store, userData.name);
                 if (window.socket && !window.socket.connected) {
                     window.socket.connect();
                 }
             }
 
-            App.handleIncomingAlarm({ source: title, location: body, orderId: data.orderId, fromPush: true });
-
-            if (document.hidden) {
+            if (!isForeground || !socketWasConnected) {
                 App.showFallbackNotification(title, body, data.orderId);
             }
         }

@@ -121,6 +121,21 @@ app.get('/stafpremium.html', (req, res) => {
     res.redirect(`/staff/app${q ? '?' + q : ''}`);
 });
 
+// ✅ FIX: Αυστηρό no-cache + Service-Worker-Allowed για /sw.js και /firebase-messaging-sw.js
+// ώστε οι PWA/Web clients να λαμβάνουν πάντα άμεσα το τελευταίο Service Worker.
+const sendNoCacheServiceWorker = (fileName) => (req, res) => {
+    res.set({
+        'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0',
+        'Surrogate-Control': 'no-store',
+        'Service-Worker-Allowed': '/'
+    });
+    res.sendFile(path.join(__dirname, 'public', fileName));
+};
+app.get(['/sw.js', '/manage/sw.js', '/staff/sw.js'], sendNoCacheServiceWorker('sw.js'));
+app.get(['/firebase-messaging-sw.js', '/manage/firebase-messaging-sw.js', '/staff/firebase-messaging-sw.js'], sendNoCacheServiceWorker('firebase-messaging-sw.js'));
+
 app.use(express.static(path.join(__dirname, 'public'))); 
 app.use('/manage', express.static(path.join(__dirname, 'public'))); // ✅ NEW: Εικονικός φάκελος για Admin PWA Isolation
 app.use('/mini', express.static(path.join(__dirname, 'mini_app'))); // ✅ NEW: Εντελώς ξεχωριστός φάκελος (Isolated App)

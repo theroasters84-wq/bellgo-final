@@ -87,7 +87,8 @@ module.exports = function(context) {
                                         respectDeviceOnline: true,
                                         respectDuty: true,
                                         io,
-                                        now
+                                        now,
+                                        logContext: 'cron:reservation-1h:admin'
                                     });
                                     if (targets.length === 0) return;
                                     const key = `${storeName}_${username}`;
@@ -166,7 +167,8 @@ module.exports = function(context) {
                                             respectDeviceOnline: true,
                                             respectDuty: true,
                                             io,
-                                            now
+                                            now,
+                                            logContext: 'cron:reservation-1h:waiter'
                                         });
                                         if (targets.length === 0) return;
                                         const key = `${storeName}_${username}`;
@@ -356,10 +358,10 @@ module.exports = function(context) {
             };
 
             if (store && Logic.isStaffRole(user.role)) {
-                // Per-device ACK fallback: μετά από 10s, ενεργοποιούμε Push fallback ΜΟΝΟ για online συσκευές που ΔΕΝ έχουν στείλει alarm-received
+                // Per-device ACK fallback: μετά από 5s, ενεργοποιούμε Push fallback για online συσκευές που ΔΕΝ έχουν στείλει foreground alarm-received
                 const pastFallbackGrace = Boolean(
                     user.ringStartTime &&
-                    (now - user.ringStartTime >= 10000)
+                    (now - user.ringStartTime >= 5000)
                 );
                 const targets = Logic.getPushTargetsForUser(store, user.store, user.username, activeUsers, {
                     respectDeviceOnline: true,
@@ -373,11 +375,19 @@ module.exports = function(context) {
                 if (targets.length === 0) continue;
                 if (!user.deviceLastPushTime) user.deviceLastPushTime = {};
                 if (!user.deviceRetryCount) user.deviceRetryCount = {};
+                if (!user.deviceFallbackLogged) user.deviceFallbackLogged = {};
+                if (!user.deviceMaxRetriesLogged) user.deviceMaxRetriesLogged = {};
 
                 targets.forEach((pushTarget) => {
                     const devKey = pushTarget.deviceKey || 'default';
                     const retryCount = Number(user.deviceRetryCount[devKey]) || 0;
-                    if (retryCount >= maxRetries) return;
+                    if (retryCount >= maxRetries) {
+                        if (!user.deviceMaxRetriesLogged[devKey]) {
+                            user.deviceMaxRetriesLogged[devKey] = true;
+                            console.log(`🛑 [PUSH RETRIES EXHAUSTED] store=${user.store} user=${user.username} device=${devKey} retries=${maxRetries}`);
+                        }
+                        return;
+                    }
 
                     const lastDevicePush = (pushTarget.session && pushTarget.session.lastPushTime)
                         || user.deviceLastPushTime[devKey]
@@ -385,6 +395,10 @@ module.exports = function(context) {
                     const requiredInterval = retrySchedule[retryCount];
 
                     if (!lastDevicePush || (now - lastDevicePush >= requiredInterval)) {
+                        if (!lastDevicePush && pastFallbackGrace && pushTarget.session && pushTarget.session.status === 'online' && !user.deviceFallbackLogged[devKey]) {
+                            user.deviceFallbackLogged[devKey] = true;
+                            console.log(`🔁 [PUSH FALLBACK] store=${user.store} user=${user.username} device=${devKey} reason=unacked_online_after_5s_grace`);
+                        }
                         if (pushTarget.session) pushTarget.session.lastPushTime = now;
                         user.deviceLastPushTime[devKey] = now;
                         user.deviceRetryCount[devKey] = retryCount + 1;

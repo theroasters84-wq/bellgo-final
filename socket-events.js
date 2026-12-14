@@ -19,6 +19,29 @@ module.exports = function(context) {
             return storesData[socket.store];
         };
 
+        // ✅ Cold-Start Queue: ουρά για update-token / set-user-status / set-duty-status που φτάνουν πριν ολοκληρωθεί το async join-store
+        socket._joinInFlight = false;
+        socket._pendingPostJoinEvents = [];
+        const MAX_POST_JOIN_QUEUE = 20;
+        const queuePostJoinEvent = (eventName, payload) => {
+            if (!Array.isArray(socket._pendingPostJoinEvents)) socket._pendingPostJoinEvents = [];
+            if (eventName === 'set-user-status' || eventName === 'set-duty-status') {
+                socket._pendingPostJoinEvents = socket._pendingPostJoinEvents.filter(item => item.event !== eventName);
+            } else if (eventName === 'update-token') {
+                const tok = (payload && typeof payload === 'object') ? payload.token : payload;
+                socket._pendingPostJoinEvents = socket._pendingPostJoinEvents.filter(item => {
+                    if (item.event !== 'update-token') return true;
+                    const existingTok = (item.payload && typeof item.payload === 'object') ? item.payload.token : item.payload;
+                    return existingTok !== tok;
+                });
+            }
+            if (socket._pendingPostJoinEvents.length >= MAX_POST_JOIN_QUEUE) {
+                socket._pendingPostJoinEvents.shift();
+            }
+            socket._pendingPostJoinEvents.push({ event: eventName, payload, queuedAt: Date.now() });
+            console.log(`⏳ [COLD-START QUEUE] Queued '${eventName}' until join-store completes (socket=${socket.id}, queueLen=${socket._pendingPostJoinEvents.length})`);
+        };
+
         // --- Handlers ---
         authHandler(socket, context, getMyStore);
         ordersHandler(socket, context, getMyStore);
@@ -43,13 +66,14 @@ module.exports = function(context) {
             const rawIncomingToken = (typeof data.token === 'string' && data.token.trim()) ? data.token.trim() : null;
             const incomingTokenInvalid = Boolean(!isCustomer && rawIncomingToken && Logic.isRecentlyInvalidatedToken(rawIncomingToken));
             const incomingToken = incomingTokenInvalid ? null : rawIncomingToken;
-            const isWebView = Logic.isAndroidWebViewSocket(socket);
+            const isNativeSocket = Logic.isNativeClientSocket(socket);
+            const hasExplicitIsNative = typeof data.isNative === 'boolean';
             const deviceKey = !isCustomer
                 ? Logic.resolveDeviceKey({
                     deviceId: data.deviceId,
                     token: incomingToken,
-                    isNative: Boolean(data.isNative) || isWebView,
-                    isAndroid: Boolean(data.isAndroid) || isWebView,
+                    isNative: (hasExplicitIsNative ? data.isNative : false) || isNativeSocket,
+                    isAndroid: Boolean(data.isAndroid) || isNativeSocket,
                     socket
                 })
                 : `cust:${socket.id}`;
@@ -60,6 +84,7 @@ module.exports = function(context) {
                 return;
             }
 
+            socket._joinInFlight = true;
             await Logic.getStoreData(storeName, db, storesData);
 
             if (socket.store && socket.store !== storeName) {
@@ -107,22 +132,36 @@ module.exports = function(context) {
                     : (prevUser && !prevSession && prevUser.status === 'background' ? 'background' : "online"));
             const effectiveCandidateToken = incomingToken || existingToken;
             const preservedNative = Boolean(
-                isWebView ||
-                (prevSession && prevSession.isNative && (!incomingToken || !prevSession.fcmToken || prevSession.fcmToken === incomingToken)) ||
-                (persistedDevice && persistedDevice.isNative && (!incomingToken || !persistedDevice.token || persistedDevice.token === incomingToken)) ||
+                isNativeSocket ||
+                (prevSession && prevSession.isNative === true && (deviceKey.startsWith('dev:') || !incomingToken || !prevSession.fcmToken || prevSession.fcmToken === incomingToken)) ||
+                (persistedDevice && persistedDevice.isNative === true && (deviceKey.startsWith('dev:') || !incomingToken || !persistedDevice.token || persistedDevice.token === incomingToken)) ||
                 (!isCustomer && effectiveCandidateToken && Logic.findNativeFlagForToken(store, username, effectiveCandidateToken))
             );
-            const resolvedIsNative = (data.isNative !== undefined ? Boolean(data.isNative) : Boolean(prevSession?.isNative || persistedDevice?.isNative || staffTokenEntry?.isNative))
-                || preservedNative;
+            let resolvedIsNative;
+            if (isCustomer) {
+                resolvedIsNative = hasExplicitIsNative ? data.isNative : false;
+            } else if (preservedNative || data.isNative === true) {
+                resolvedIsNative = true;
+            } else if (data.isNative === false) {
+                resolvedIsNative = false;
+            } else if (prevSession && typeof prevSession.isNative === 'boolean') {
+                resolvedIsNative = prevSession.isNative;
+            } else if (persistedDevice && typeof persistedDevice.isNative === 'boolean') {
+                resolvedIsNative = persistedDevice.isNative;
+            } else if (staffTokenEntry && typeof staffTokenEntry.isNative === 'boolean') {
+                resolvedIsNative = staffTokenEntry.isNative;
+            } else {
+                resolvedIsNative = undefined;
+            }
             const resolvedIsAndroid = (data.isAndroid !== undefined
                 ? Boolean(data.isAndroid)
                 : (prevSession?.isAndroid !== undefined ? prevSession.isAndroid : (persistedDevice?.isAndroid !== undefined ? persistedDevice.isAndroid : prevUser?.isAndroid)))
-                || resolvedIsNative;
-            const resolvedPlatform = (resolvedIsNative && (!data.platform || data.platform === 'unknown' || data.platform === 'web-android' || data.platform === 'web-mobile'))
+                || (resolvedIsNative === true);
+            const resolvedPlatform = (resolvedIsNative === true && (!data.platform || data.platform === 'unknown' || data.platform === 'web-android' || data.platform === 'web-mobile'))
                 ? 'native-android'
                 : ((typeof data.platform === 'string' && data.platform.trim())
                     ? data.platform.trim()
-                    : (resolvedIsNative ? 'native-android' : (resolvedIsAndroid ? 'web-mobile' : 'unknown')));
+                    : (resolvedIsNative === true ? 'native-android' : (resolvedIsAndroid ? 'web-mobile' : 'unknown')));
             const existingRingSource = wasRinging ? (prevUser?.ringSource || null) : null;
             const existingRingLocation = wasRinging ? (prevUser?.ringLocation || null) : null;
             const existingRingIsDirect = wasRinging ? Boolean(prevUser?.ringIsDirect) : false;
@@ -247,8 +286,26 @@ module.exports = function(context) {
                     socket.emit('ring-bell', ringPayload);
                 }
             }
+
+            socket._joinInFlight = false;
+            if (Array.isArray(socket._pendingPostJoinEvents) && socket._pendingPostJoinEvents.length > 0) {
+                const queued = socket._pendingPostJoinEvents.splice(0, socket._pendingPostJoinEvents.length);
+                console.log(`▶️ [COLD-START REPLAY] Replaying ${queued.length} queued event(s) after join-store for ${username} (${storeName})`);
+                queued.forEach((item) => {
+                    try {
+                        if (item.event === 'update-token') handleUpdateToken(item.payload);
+                        else if (item.event === 'set-user-status') handleSetUserStatus(item.payload);
+                        else if (item.event === 'set-duty-status') handleSetDutyStatus(item.payload);
+                    } catch (replayErr) {
+                        console.error(`❌ [COLD-START REPLAY] Failed replaying '${item.event}':`, replayErr);
+                    }
+                });
+            }
           } catch (e) {
+              socket._joinInFlight = false;
               console.error("❌ Join Store Error:", e);
+          } finally {
+              socket._joinInFlight = false;
           }
         });
 
@@ -269,7 +326,7 @@ module.exports = function(context) {
             }
         });
 
-        socket.on('update-token', (data) => {
+        const handleUpdateToken = (data) => {
             if (!socket.store || !data) return;
             const isObj = typeof data === 'object' && data !== null;
             const rawTokenValue = isObj ? data.token : (typeof data === 'string' ? data : null);
@@ -290,11 +347,11 @@ module.exports = function(context) {
             const key = `${socket.store}_${safeUsername}`;
             const socketNormalizedRole = Logic.normalizeRole(socket.role, 'waiter');
             let currentRole = socketNormalizedRole;
-            const isWebView = Logic.isAndroidWebViewSocket(socket);
+            const isNativeSocket = Logic.isNativeClientSocket(socket);
             const hasExplicitIsNative = isObj && typeof data.isNative === 'boolean';
-            let currentIsNative = (hasExplicitIsNative ? data.isNative : false) || isWebView;
+            let currentIsNative = isNativeSocket ? true : (hasExplicitIsNative ? data.isNative : undefined);
             const hasExplicitIsAndroid = isObj && typeof data.isAndroid === 'boolean';
-            let currentIsAndroid = (hasExplicitIsAndroid ? data.isAndroid : currentIsNative) || isWebView;
+            let currentIsAndroid = (hasExplicitIsAndroid ? data.isAndroid : (currentIsNative === true)) || isNativeSocket;
             const incomingDeviceId = isObj ? data.deviceId : null;
             const incomingPlatform = (isObj && typeof data.platform === 'string' && data.platform.trim()) ? data.platform.trim() : 'unknown';
             const isSelfSocket = (safeUsername === socket.username);
@@ -303,7 +360,7 @@ module.exports = function(context) {
             const deviceKey = Logic.resolveDeviceKey({
                 deviceId: incomingDeviceId,
                 token: tokenValue,
-                isNative: currentIsNative,
+                isNative: currentIsNative === true,
                 isAndroid: currentIsAndroid,
                 socket: isSelfSocket ? socket : null
             });
@@ -311,13 +368,14 @@ module.exports = function(context) {
             if (activeUsers[key]) {
                 currentRole = Logic.normalizeRole(activeUsers[key].role, socketNormalizedRole);
                 const existingSess = activeUsers[key].sessions && activeUsers[key].sessions[deviceKey];
-                if (!hasExplicitIsNative) {
-                    currentIsNative = currentIsNative || (existingSess ? Boolean(existingSess.isNative) : Boolean(activeUsers[key].isNative));
-                } else if (existingSess && existingSess.isNative && (!existingSess.fcmToken || existingSess.fcmToken === tokenValue)) {
+                if (existingSess && existingSess.isNative === true && (deviceKey.startsWith('dev:') || !existingSess.fcmToken || existingSess.fcmToken === tokenValue)) {
                     currentIsNative = true;
+                } else if (currentIsNative === undefined) {
+                    if (existingSess && typeof existingSess.isNative === 'boolean') currentIsNative = existingSess.isNative;
+                    else if (typeof activeUsers[key].isNative === 'boolean') currentIsNative = activeUsers[key].isNative;
                 }
                 if (!hasExplicitIsAndroid) {
-                    currentIsAndroid = currentIsAndroid || (existingSess ? Boolean(existingSess.isAndroid) : Boolean(activeUsers[key].isAndroid || currentIsNative));
+                    currentIsAndroid = currentIsAndroid || (existingSess ? Boolean(existingSess.isAndroid) : Boolean(activeUsers[key].isAndroid || currentIsNative === true));
                 }
             }
 
@@ -327,19 +385,20 @@ module.exports = function(context) {
                 const existingDev = existingRecord && existingRecord.devices && existingRecord.devices[deviceKey];
                 if (!activeUsers[key] && (existingRecord || existingLegacy)) {
                     currentRole = Logic.normalizeRole((existingRecord && existingRecord.role) || (existingLegacy && existingLegacy.role), socketNormalizedRole);
-                    if (!hasExplicitIsNative) {
-                        currentIsNative = currentIsNative || (existingDev ? Boolean(existingDev.isNative) : Boolean(existingLegacy && existingLegacy.isNative));
+                    if (currentIsNative === undefined) {
+                        if (existingDev && typeof existingDev.isNative === 'boolean') currentIsNative = existingDev.isNative;
+                        else if (existingLegacy && typeof existingLegacy.isNative === 'boolean') currentIsNative = existingLegacy.isNative;
                     }
                 }
                 // Προστασία isNative: true αν το ίδιο deviceKey ή το ίδιο token είναι ήδη καταχωρημένο ως native
                 if (
-                    (existingDev && existingDev.isNative && (!existingDev.token || existingDev.token === tokenValue)) ||
+                    (existingDev && existingDev.isNative === true && (deviceKey.startsWith('dev:') || !existingDev.token || existingDev.token === tokenValue)) ||
                     Logic.findNativeFlagForToken(store, safeUsername, tokenValue)
                 ) {
                     currentIsNative = true;
                 }
             }
-            if (currentIsNative) {
+            if (currentIsNative === true) {
                 currentIsAndroid = true;
             }
 
@@ -396,7 +455,11 @@ module.exports = function(context) {
                     const targetSess = activeUsers[key].sessions[deviceKey];
                     if (targetSess) {
                         targetSess.fcmToken = tokenValue;
-                        targetSess.isNative = Boolean(targetSess.isNative || currentIsNative);
+                        if (targetSess.isNative === true || currentIsNative === true) {
+                            targetSess.isNative = true;
+                        } else if (typeof currentIsNative === 'boolean') {
+                            targetSess.isNative = currentIsNative;
+                        }
                     }
                     activeUsers[key].fcmToken = tokenValue;
                     Logic.recomputeActiveUserAggregate(activeUsers[key]);
@@ -412,7 +475,7 @@ module.exports = function(context) {
                     deviceKey,
                     token: tokenValue,
                     role: currentRole,
-                    isNative: Boolean(currentIsNative),
+                    isNative: currentIsNative,
                     isAndroid: Boolean(currentIsAndroid),
                     platform: incomingPlatform,
                     now,
@@ -424,6 +487,15 @@ module.exports = function(context) {
                     Logic.saveStoreToFirebase(socket.store, db, storesData);
                 }
             }
+        };
+
+        socket.on('update-token', (data) => {
+            if (!data) return;
+            if (!socket.store || socket._joinInFlight) {
+                queuePostJoinEvent('update-token', data);
+                return;
+            }
+            handleUpdateToken(data);
         });
 
         socket.on('save-menu', (data) => {
@@ -523,6 +595,7 @@ module.exports = function(context) {
             if (store && !force) {
                 const dutyState = Logic.evaluateUserDutyState(store, tName, t, now);
                 if (!dutyState.canReceiveDirectAlarm) {
+                    console.log(`⏭️ [PUSH SKIP][trigger-alarm] store=${socket.store} target=${tName} reason=duty_blocked(${dutyState.dutyStatus}:${dutyState.dutyReason || 'manual'})`);
                     socket.emit('alarm-blocked-off-duty', {
                         target: tName,
                         dutyStatus: dutyState.dutyStatus,
@@ -557,7 +630,8 @@ module.exports = function(context) {
                     isDirectCall: true,
                     force,
                     io,
-                    now
+                    now,
+                    logContext: 'trigger-alarm'
                 });
                 if (targets.length > 0 && t) {
                     t.lastPushTime = now;
@@ -596,13 +670,17 @@ module.exports = function(context) {
             const key = `${socket.store}_${socket.username}`;
             const t = activeUsers[key];
             if (t) {
-                if (!t.deviceAlarmAcked || typeof t.deviceAlarmAcked !== 'object') {
-                    t.deviceAlarmAcked = {};
-                }
-                if (socket.deviceKey) {
+                const sess = (socket.deviceKey && t.sessions) ? t.sessions[socket.deviceKey] : null;
+                const isActivelyOnline = Boolean(!sess || sess.status === 'online');
+                // Σημειώνουμε per-device foreground ACK ΜΟΝΟ αν η συσκευή είναι πραγματικά online —
+                // σε background/sleeping/offline tab ΔΕΝ φιμώνουμε τα push retries/fallbacks!
+                if (socket.deviceKey && isActivelyOnline) {
+                    if (!t.deviceAlarmAcked || typeof t.deviceAlarmAcked !== 'object') {
+                        t.deviceAlarmAcked = {};
+                    }
                     t.deviceAlarmAcked[socket.deviceKey] = true;
-                    if (t.sessions && t.sessions[socket.deviceKey]) {
-                        t.sessions[socket.deviceKey].alarmReceived = true;
+                    if (sess) {
+                        sess.alarmReceived = true;
                     }
                 }
                 if (!t.alarmReceived || t.alarmFailed) {
@@ -825,7 +903,9 @@ module.exports = function(context) {
             }
         });
 
-        socket.on('disconnect', () => { 
+        socket.on('disconnect', () => {
+            socket._pendingPostJoinEvents = [];
+            socket._joinInFlight = false;
             const found = Logic.findActiveUserBySocket(activeUsers, socket);
             if (!found || !found.user) return;
             const { user, deviceKey } = found;
@@ -895,7 +975,12 @@ module.exports = function(context) {
                         isRinging: false, isNative: false
                     };
                 } else {
-                    const isWebView = Logic.isAndroidWebViewSocket(socket);
+                    const isNativeSocket = Logic.isNativeClientSocket(socket);
+                    const recoveredIsNative = isNativeSocket
+                        ? true
+                        : (typeof persistedDev?.isNative === 'boolean'
+                            ? persistedDev.isNative
+                            : (typeof staffTokenEntry?.isNative === 'boolean' ? staffTokenEntry.isNative : undefined));
                     const recoveredUser = Logic.upsertActiveUserSession(activeUsers, {
                         storeName: socket.store,
                         username: socket.username,
@@ -904,9 +989,9 @@ module.exports = function(context) {
                         deviceKey,
                         fcmToken: persistedDev?.token || staffTokenEntry?.token || null,
                         status: recoveredStatus,
-                        isNative: Boolean(persistedDev?.isNative ?? staffTokenEntry?.isNative) || isWebView,
-                        isAndroid: Boolean(persistedDev?.isAndroid ?? persistedDev?.isNative ?? staffTokenEntry?.isNative) || isWebView,
-                        platform: persistedDev?.platform || (isWebView ? 'native-android' : 'unknown'),
+                        isNative: recoveredIsNative,
+                        isAndroid: Boolean(persistedDev?.isAndroid || recoveredIsNative === true) || isNativeSocket,
+                        platform: persistedDev?.platform || (isNativeSocket ? 'native-android' : 'unknown'),
                         store,
                         now
                     });
@@ -944,7 +1029,10 @@ module.exports = function(context) {
 
                 if (!sess) {
                     const persistedDev = store?.staffDevices?.[socket.username]?.devices?.[deviceKey] || null;
-                    const isWebView = Logic.isAndroidWebViewSocket(socket);
+                    const isNativeSocket = Logic.isNativeClientSocket(socket);
+                    const recoveredIsNative = isNativeSocket
+                        ? true
+                        : (typeof persistedDev?.isNative === 'boolean' ? persistedDev.isNative : undefined);
                     Logic.upsertActiveUserSession(activeUsers, {
                         storeName: socket.store,
                         username: socket.username,
@@ -953,9 +1041,9 @@ module.exports = function(context) {
                         deviceKey,
                         fcmToken: persistedDev?.token || null,
                         status: clientStatus,
-                        isNative: Boolean(persistedDev?.isNative) || isWebView,
-                        isAndroid: Boolean(persistedDev?.isAndroid) || isWebView,
-                        platform: persistedDev?.platform || (isWebView ? 'native-android' : 'unknown'),
+                        isNative: recoveredIsNative,
+                        isAndroid: Boolean(persistedDev?.isAndroid || recoveredIsNative === true) || isNativeSocket,
+                        platform: persistedDev?.platform || (isNativeSocket ? 'native-android' : 'unknown'),
                         store,
                         now
                     });
@@ -1030,7 +1118,7 @@ module.exports = function(context) {
             }
         });
         
-        socket.on('set-user-status', (payload) => {
+        const handleSetUserStatus = (payload) => {
             if (!socket.store || !socket.username) return;
             const isObj = typeof payload === 'object' && payload !== null;
             const status = isObj ? payload.status : payload;
@@ -1068,10 +1156,19 @@ module.exports = function(context) {
                     Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
                 }
             }
+        };
+
+        socket.on('set-user-status', (payload) => {
+            if (!payload) return;
+            if (!socket.store || !socket.username || socket._joinInFlight) {
+                queuePostJoinEvent('set-user-status', payload);
+                return;
+            }
+            handleSetUserStatus(payload);
         });
 
         // ✅ Phase 4 (Shift Hygiene): Χειροκίνητη εναλλαγή Εντός / Εκτός Βάρδιας χωρίς logout
-        socket.on('set-duty-status', (data) => {
+        const handleSetDutyStatus = (data) => {
             if (!socket.store || !socket.username || !data) return;
             const store = getMyStore();
             if (!store || !Logic.isStaffRole(socket.role)) return;
@@ -1100,6 +1197,15 @@ module.exports = function(context) {
                 storesData
             });
             console.log(`🌙 [SHIFT HYGIENE] User '${requestedTarget}' in store='${socket.store}' set to '${requestedStatus}' (by ${socket.username})`);
+        };
+
+        socket.on('set-duty-status', (data) => {
+            if (!data) return;
+            if (!socket.store || !socket.username || socket._joinInFlight) {
+                queuePostJoinEvent('set-duty-status', data);
+                return;
+            }
+            handleSetDutyStatus(data);
         });
     });
 };

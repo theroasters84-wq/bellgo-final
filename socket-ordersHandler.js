@@ -329,7 +329,8 @@ module.exports = function(socket, context, getMyStore) {
                         respectDeviceOnline: true,
                         respectDuty: true,
                         io,
-                        now
+                        now,
+                        logContext: 'admin-only-call'
                     });
                     if (targets.length === 0) return;
                     const key = `${socket.store}_${username}`;
@@ -643,6 +644,8 @@ module.exports = function(socket, context, getMyStore) {
                         3600,
                         { storeName: socket.store, username: o.from, storesData, activeUsers, db }
                     );
+                } else {
+                    console.log(`⏭️ [PUSH SKIP][ready-order] store=${socket.store} orderId=${o.id} customer=${o.from} reason=no_customer_token`);
                 }
                 
             }
@@ -657,9 +660,14 @@ module.exports = function(socket, context, getMyStore) {
         if(order) {
             if (targetDriver === 'ALL') {
                 const now = Date.now();
-                Object.values(activeUsers).filter(u => u.store === socket.store && Logic.normalizeRole(u.role, '') === 'driver').forEach(u => {
+                const driverUsernames = new Set();
+                Object.values(activeUsers).filter(u => u && u.store === socket.store && Logic.normalizeRole(u.role, '') === 'driver').forEach(u => {
+                    driverUsernames.add(u.username);
                     const duty = Logic.evaluateUserDutyState(store, u.username, u, now);
-                    if (!duty.canReceiveBroadcastPush) return;
+                    if (!duty.canReceiveBroadcastPush) {
+                        console.log(`⏭️ [PUSH SKIP][assign-delivery:ALL] store=${socket.store} user=${u.username} reason=duty_blocked(${duty.dutyStatus}:${duty.dutyReason || 'none'})`);
+                        return;
+                    }
                     Logic.hydrateRingingStaffUser(activeUsers, {
                         storeName: socket.store,
                         store,
@@ -679,62 +687,69 @@ module.exports = function(socket, context, getMyStore) {
                 const staffUsers = Logic.getStoreStaffUsernames(store);
                 staffUsers.forEach((dRole, username) => {
                     if (dRole === 'driver') {
-                        const targets = Logic.getPushTargetsForUser(store, socket.store, username, activeUsers, {
-                            respectDeviceOnline: true,
-                            respectDuty: true,
-                            io,
+                        driverUsernames.add(username);
+                    }
+                });
+                if (driverUsernames.size === 0) {
+                    console.warn(`⚠️ [PUSH SKIP][assign-delivery:ALL] store=${socket.store} orderId=${order.id} reason=no_drivers_registered`);
+                }
+                driverUsernames.forEach((username) => {
+                    const targets = Logic.getPushTargetsForUser(store, socket.store, username, activeUsers, {
+                        respectDeviceOnline: true,
+                        respectDuty: true,
+                        io,
+                        now,
+                        logContext: 'assign-delivery:ALL'
+                    });
+                    if (targets.length === 0) return;
+                    const key = `${socket.store}_${username}`;
+                    // Hydrate sleeping/offline/post-restart on-duty driver ώστε να τρέχει το cron retry loop & το ring-bell στο reconnect
+                    if (!activeUsers[key] || !activeUsers[key].isRinging) {
+                        Logic.hydrateRingingStaffUser(activeUsers, {
+                            storeName: socket.store,
+                            store,
+                            username,
+                            role: 'driver',
+                            targets,
+                            source: "ΑΝΑΘΕΣΗ 🛵",
+                            location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ",
+                            ringTitle: "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
+                            ringBody: "Έτοιμη παραγγελία για διανομή!",
+                            orderId: order.id,
+                            isDirect: false,
+                            force: false,
                             now
                         });
-                        if (targets.length === 0) return;
-                        const key = `${socket.store}_${username}`;
-                        // Hydrate sleeping/offline/post-restart on-duty driver ώστε να τρέχει το cron retry loop & το ring-bell στο reconnect
-                        if (!activeUsers[key] || !activeUsers[key].isRinging) {
-                            Logic.hydrateRingingStaffUser(activeUsers, {
-                                storeName: socket.store,
-                                store,
-                                username,
-                                role: 'driver',
-                                targets,
-                                source: "ΑΝΑΘΕΣΗ 🛵",
-                                location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ",
-                                ringTitle: "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
-                                ringBody: "Έτοιμη παραγγελία για διανομή!",
-                                orderId: order.id,
-                                isDirect: false,
-                                force: false,
-                                now
-                            });
-                        }
-                        if (activeUsers[key]) {
-                            activeUsers[key].lastPushTime = now;
-                            if (!activeUsers[key].deviceLastPushTime) activeUsers[key].deviceLastPushTime = {};
-                            if (!activeUsers[key].deviceRetryCount) activeUsers[key].deviceRetryCount = {};
-                        }
-                        targets.forEach((pushTarget) => {
-                            if (pushTarget.session) pushTarget.session.lastPushTime = now;
-                            if (activeUsers[key] && pushTarget.deviceKey) {
-                                activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
-                                activeUsers[key].deviceRetryCount[pushTarget.deviceKey] = 0;
-                            }
-                            Logic.sendPushNotification(
-                                {
-                                    fcmToken: pushTarget.fcmToken,
-                                    role: 'driver',
-                                    isNative: pushTarget.isNative,
-                                    store: socket.store,
-                                    username,
-                                    deviceKey: pushTarget.deviceKey
-                                },
-                                "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
-                                "Έτοιμη παραγγελία για διανομή!",
-                                { type: "alarm", orderId: order.id, location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ", targetUser: username, targetStore: socket.store, deviceKey: pushTarget.deviceKey },
-                                YOUR_DOMAIN,
-                                admin,
-                                Logic.ALARM_PUSH_TTL_SECONDS,
-                                { storeName: socket.store, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
-                            );
-                        });
                     }
+                    if (activeUsers[key]) {
+                        activeUsers[key].lastPushTime = now;
+                        if (!activeUsers[key].deviceLastPushTime) activeUsers[key].deviceLastPushTime = {};
+                        if (!activeUsers[key].deviceRetryCount) activeUsers[key].deviceRetryCount = {};
+                    }
+                    targets.forEach((pushTarget) => {
+                        if (pushTarget.session) pushTarget.session.lastPushTime = now;
+                        if (activeUsers[key] && pushTarget.deviceKey) {
+                            activeUsers[key].deviceLastPushTime[pushTarget.deviceKey] = now;
+                            activeUsers[key].deviceRetryCount[pushTarget.deviceKey] = 0;
+                        }
+                        Logic.sendPushNotification(
+                            {
+                                fcmToken: pushTarget.fcmToken,
+                                role: 'driver',
+                                isNative: pushTarget.isNative,
+                                store: socket.store,
+                                username,
+                                deviceKey: pushTarget.deviceKey
+                            },
+                            "ΝΕΑ ΔΙΑΝΟΜΗ 🛵",
+                            "Έτοιμη παραγγελία για διανομή!",
+                            { type: "alarm", orderId: order.id, location: "ΝΕΑ ΠΑΡΑΓΓΕΛΙΑ", targetUser: username, targetStore: socket.store, deviceKey: pushTarget.deviceKey },
+                            YOUR_DOMAIN,
+                            admin,
+                            Logic.ALARM_PUSH_TTL_SECONDS,
+                            { storeName: socket.store, username, deviceKey: pushTarget.deviceKey, storesData, activeUsers, db, io }
+                        );
+                    });
                 });
                 Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
             } else {
@@ -749,7 +764,8 @@ module.exports = function(socket, context, getMyStore) {
                     isDirectCall: true,
                     force: true,
                     io,
-                    now
+                    now,
+                    logContext: 'assign-delivery:direct'
                 });
                 const t = Logic.hydrateRingingStaffUser(activeUsers, {
                     storeName: socket.store,
