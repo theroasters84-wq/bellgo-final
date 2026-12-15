@@ -74,12 +74,13 @@ export const ReserveTable = {
             </div>
         `;
 
+        const acceptCard = !window.cardPaymentsSettings || window.cardPaymentsSettings.acceptCard !== false;
         const step4Html = `
             <div id="step4" style="display:none; background:#ffffff; padding:25px; border-radius:15px; width:100%; max-width:350px; text-align:center; border:1px solid #e5e7eb; box-shadow:0 10px 30px rgba(0,0,0,0.1);">
                 <h3 style="color:#10B981;">${t('payment_method') || 'Τρόπος Πληρωμής'}</h3>
                 <button id="btnCallWaiter" style="width:100%; padding:15px; margin-bottom:10px; background:#F59E0B; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(245,158,11,0.3);">🛎️ ${t('btn_call_waiter') || 'ΚΛΗΣΗ ΣΕΡΒΙΤΟΡΟΥ'}</button>
-                <button id="btnPayPosAtTable" style="width:100%; padding:15px; margin-bottom:10px; background:#10B981; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(16,185,129,0.3);">📱 ΠΛΗΡΩΜΗ ΣΤΟ ΤΡΑΠΕΖΙ (POS)</button>
-                <button id="btnPayStripe" class="stripe-payment-ui" style="width:100%; padding:15px; margin-bottom:10px; background:#635BFF; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(99,91,255,0.3);">💳 ${t('btn_pay_stripe') || 'ONLINE (Stripe)'}</button>
+                <button id="btnPayPosAtTable" ${acceptCard ? '' : 'disabled'} style="width:100%; padding:15px; margin-bottom:10px; background:#10B981; color:white; border:none; border-radius:8px; font-size:16px; font-weight:bold; box-shadow:0 4px 10px rgba(16,185,129,0.3); opacity:${acceptCard ? '1' : '0.5'}; cursor:${acceptCard ? 'pointer' : 'not-allowed'};">${acceptCard ? '💳 ΠΛΗΡΩΜΗ ΜΕ ΚΑΡΤΑ / POS ΣΤΟ ΤΡΑΠΕΖΙ' : '💳 ΚΑΡΤΑ / POS (ΜΗ ΔΙΑΘΕΣΙΜΗ)'}</button>
+                ${acceptCard ? '' : `<div style="font-size:12px; color:#991b1b; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:8px; margin-bottom:10px;">ℹ️ ${t('card_not_accepted_msg') || 'Το κατάστημα δεν δέχεται πληρωμές με κάρτα αυτή τη στιγμή.'}</div>`}
                 <button id="btnBack3" style="background:none; border:none; color:#6b7280; font-weight:bold; margin-top:10px; cursor:pointer;">${t('back') || '🔙 ΠΙΣΩ'}</button>
             </div>
         `;
@@ -146,43 +147,18 @@ export const ReserveTable = {
             modal.remove();
         };
         document.getElementById('btnPayPosAtTable').onclick = () => {
-            window.socket.emit('admin-only-call', { table: window.tableNumber, msg: 'Ζητάει λογαριασμό (Θα πληρώσει με POS)' });
-            alert(t('waiter_notified') || "Ειδοποιήσαμε τον σερβιτόρο να φέρει το POS!");
-            modal.remove();
-        };
-        document.getElementById('btnPayStripe').onclick = () => {
-            if(!window.storeHasStripe) return alert(t('card_unavailable') || "Η πληρωμή με κάρτα δεν είναι διαθέσιμη.");
-            ReserveTable.payExistingOrder(data.orderId, total);
+            if (!acceptCard) {
+                alert(t('card_not_accepted_msg') || "Το κατάστημα δεν δέχεται πληρωμές με κάρτα αυτή τη στιγμή.");
+                return;
+            }
+            window.socket.emit('admin-only-call', { table: window.tableNumber, msg: 'Ζητάει λογαριασμό (Θα πληρώσει με κάρτα / ασύρματο POS)' });
+            alert(t('waiter_notified') || "Ειδοποιήσαμε τον σερβιτόρο να φέρει το ασύρματο POS!");
             modal.remove();
         };
         document.getElementById('btnBack3').onclick = () => {
             s4.style.display = 'none';
             s2.style.display = 'block';
         };
-    },
-
-    payExistingOrder: async (orderId, amount) => {
-        // ✅ FIX: Safe translation wrapper
-        const t = (k) => {
-            if (!window.App || !window.App.t) return undefined;
-            const res = window.App.t(k);
-            return res === k ? undefined : res;
-        };
-        const TARGET_STORE = window.TARGET_STORE;
-        
-        try {
-            const forceLive = localStorage.getItem('use_live_backend') === 'true';
-            const isLocal = !window.location.hostname.includes('onrender.com');
-            const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
-
-            const res = await fetch(`${baseUrl}/create-qr-payment`, { 
-                method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ amount: amount, storeName: TARGET_STORE, orderId: orderId })
-            });
-            const data = await res.json();
-            if(data.url) window.location.href = data.url;
-            else alert((t('error') || "Σφάλμα: ") + (data.error || "Άγνωστο"));
-        } catch(e) { alert(t('connection_error') || "Σφάλμα σύνδεσης."); }
     },
 
     // --- ADMIN RESERVATION LOGIC (Moved from premium.js) ---

@@ -113,5 +113,19 @@
     "resume_shift": "Resume Shift",
     "shift_hygiene": "🌙 SHIFT HYGIENE (Auto End Shift)",
     "off_duty_banner": "Off Duty (Notifications Paused)",
-    "call_off_duty_confirm": "{username} is currently Off Duty (Muted).\nDo you still want to send an alarm?"
+    "call_off_duty_confirm": "{username} is currently Off Duty (Muted).\nDo you still want to send an alarm?",
+    "cancel_order_confirm": "Are you sure you want to cancel this order?",
+    "status_cancelled": "Cancelled",
+    "order_cancelled_msg": "Your order was cancelled by the store",
+    "card_payments_settings": "💳 CARD PAYMENTS (POS)",
+    "card_unavailable_store": "CARD (UNAVAILABLE)",
+    "card_unavailable_delivery": "CARD (UNAVAILABLE FOR DELIVERY)",
+    "card_not_accepted_msg": "ℹ️ This store does not accept card payments at this time. Please choose Cash.",
+    "card_not_accepted_delivery_msg": "ℹ️ Card payment is not available for Delivery. Please choose Cash.",
+    "card_pos_delivery": "CARD (Wireless POS on delivery)",
+    "card_pos_delivery_notice": "ℹ️ No online charge. You will pay by card using a wireless POS upon delivery.",
+    "card_pos_pickup": "CARD (POS at the store)",
+    "card_pos_pickup_notice": "ℹ️ No online charge. You will pay by card via POS upon pickup.",
+    "card_pos_table": "CARD (POS at the table)",
+    "card_pos_table_notice": "ℹ️ No online charge. You will pay by card via wireless POS at your table."
 }

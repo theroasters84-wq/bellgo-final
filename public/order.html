@@ -17,7 +17,6 @@
     <link rel="manifest" id="dynamicManifest">
     <link rel="stylesheet" href="/style.css?v=5">
 
-    <script src="https://js.stripe.com/v3/"></script>
     <script src="/socket.io/socket.io.js"></script>
 
     <script>
@@ -134,7 +133,8 @@
         <div class="details-box">
             <h3 style="color:#FFD700;" data-i18n="payment_method">Τρόπος Πληρωμής</h3>
             <button class="btn-pay" id="payCash" onclick="App.confirmPayment('💵 ΜΕΤΡΗΤΑ')">💵 <span data-i18n="cash">ΜΕΤΡΗΤΑ</span></button>
-            <button class="btn-pay stripe-payment-ui" id="payCard" onclick="App.confirmPayment('💳 ΚΑΡΤΑ')">💳 <span data-i18n="card">ΚΑΡΤΑ</span></button>
+            <button class="btn-pay" id="payCard" onclick="App.confirmPayment('card')">💳 <span data-i18n="card">ΚΑΡΤΑ</span></button>
+            <div id="cardPaymentNotice" style="display:none; font-size:12px; line-height:1.45; margin-top:8px; padding:10px; border-radius:8px; text-align:center;"></div>
             <button onclick="document.getElementById('paymentOverlay').style.display='none'" style="background:transparent; border:none; color:#aaa; margin-top:15px; font-size:14px; cursor:pointer;" data-i18n="cancel">ΑΚΥΡΩΣΗ</button>
         </div>
     </div>
@@ -346,6 +346,6 @@
         </div>
     </div>
 
-    <script type="module" src="/order.js?v=8"></script>
+    <script type="module" src="/order.js?v=9"></script>
 </body>
 </html>

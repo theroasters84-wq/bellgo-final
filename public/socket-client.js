@@ -37,12 +37,6 @@ export function initSockets(App, ctx) {
 
     socket.on('menu-update', (data) => { 
         App.renderMenu(data); 
-        
-        // ✅ FIX: Ελέγχουμε για πληρωμή ΜΟΝΟ αφού έχουμε συνδεθεί επιτυχώς (πήραμε μενού)
-        if (!ctx.hasCheckedStripe) {
-            ctx.hasCheckedStripe = true;
-            App.checkStripeReturn();
-        }
     });
 
     // ✅ NEW: Απάντηση για το αν υπάρχει ενεργό τραπέζι
@@ -70,8 +64,13 @@ export function initSockets(App, ctx) {
                 if(el) el.innerText = settings.hours;
             }
             
-            ctx.storeHasStripe = !!settings.stripeConnectId;
-            window.storeHasStripe = ctx.storeHasStripe; // ✅ Update global
+            const rawCardCfg = (settings.cardPayments && typeof settings.cardPayments === 'object')
+                ? settings.cardPayments
+                : { acceptCard: true, acceptCardDelivery: true };
+            const acceptCard = rawCardCfg.acceptCard !== false;
+            const acceptCardDelivery = acceptCard && rawCardCfg.acceptCardDelivery !== false;
+            ctx.cardPaymentsSettings = { acceptCard, acceptCardDelivery };
+            window.cardPaymentsSettings = ctx.cardPaymentsSettings;
             
             // ✅ Google Maps Review Button Logic
             if (settings.googleMapsUrl) {
@@ -146,8 +145,19 @@ export function initSockets(App, ctx) {
                     changed = true;
                 }
             } else {
-                // ✅ NEW: Αν η παραγγελία κλείσει (διαγραφεί) από το κατάστημα (π.χ. Τραπέζι)
-                if (localOrder.status !== 'completed' && localOrder.status !== 'ready') {
+                // ✅ Αν η παραγγελία έχει ήδη σημανθεί ως ακυρωμένη, ΜΗΝ την εμφανίσεις ποτέ ως 'completed'
+                if (localOrder.status === 'cancelled') {
+                    return;
+                }
+                // ✅ Αν ήταν 'pending' και αφαιρέθηκε από τον server (π.χ. ακυρώθηκε όσο ο πελάτης ήταν offline/reconnecting),
+                // τη σημειώνουμε ως 'cancelled' και ΟΧΙ ως «✅ Ολοκληρώθηκε»
+                if (localOrder.status === 'pending') {
+                    localOrder.status = 'cancelled';
+                    localOrder.cancelMessage = ctx.t('order_cancelled_msg') || 'Η παραγγελία σου ακυρώθηκε από το κατάστημα';
+                    localOrder.cancelledAt = Date.now();
+                    localOrder.readyTime = Date.now();
+                    changed = true;
+                } else if (localOrder.status !== 'completed' && localOrder.status !== 'ready') {
                     localOrder.status = 'completed';
                     localOrder.readyTime = Date.now(); // Start 30min timer
                     changed = true;
@@ -174,6 +184,56 @@ export function initSockets(App, ctx) {
             localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
             ctx.activeOrders = activeOrders; // trigger setter
             App.updateStatusUI(false);
+        }
+    });
+
+    // ✅ Άμεση ενημέρωση ακύρωσης παραγγελίας από το κατάστημα
+    socket.on('order-cancelled', (data) => {
+        if (!data || data.id === undefined || data.id === null) return;
+        const activeOrders = ctx.activeOrders;
+        const cancelledId = String(data.id);
+        const order = activeOrders.find(o => String(o.id) === cancelledId);
+        const cancelMsg = (data && data.message) || ctx.t('order_cancelled_msg') || 'Η παραγγελία σου ακυρώθηκε από το κατάστημα';
+
+        if (App.existingOrderId && String(App.existingOrderId) === cancelledId) {
+            App.existingOrderId = null;
+        }
+
+        if (order) {
+            order.status = 'cancelled';
+            order.cancelMessage = cancelMsg;
+            order.cancelledAt = Date.now();
+            order.readyTime = Date.now();
+
+            if (window.pickupInterval) {
+                clearInterval(window.pickupInterval);
+                window.pickupInterval = null;
+            }
+            if (window.pickupAudio) {
+                window.pickupAudio.pause();
+                window.pickupAudio.currentTime = 0;
+            }
+            const readyModal = document.getElementById('readyPickupModal');
+            if (readyModal) readyModal.style.display = 'none';
+
+            localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
+            ctx.activeOrders = activeOrders;
+            App.updateStatusUI(true);
+        }
+    });
+
+    // ✅ Ενημέρωση σφάλματος καταχώρησης παραγγελίας (π.χ. αν απενεργοποιήθηκε η κάρτα)
+    socket.on('order-error', (data) => {
+        if (!data) return;
+        if (data.id !== undefined && data.id !== null) {
+            const rejectedId = String(data.id);
+            const filtered = (ctx.activeOrders || []).filter(o => String(o.id) !== rejectedId);
+            localStorage.setItem('bellgo_active_orders', JSON.stringify(filtered));
+            ctx.activeOrders = filtered;
+            App.updateStatusUI(false);
+        }
+        if (data.error) {
+            alert('⚠️ ' + data.error);
         }
     });
 

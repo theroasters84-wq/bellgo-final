@@ -1254,10 +1254,66 @@
 
                 socket.on('chat-message', (data) => App.appendChat(data));
                 socket.on('orders-update', (orders) => {
-                    App.allActiveOrders = orders;
-                    const myCount = orders.filter(o => o.from === userData.name).length;
+                    App.allActiveOrders = orders || [];
+                    const activeIdSet = new Set(App.allActiveOrders.map(o => String(o.id)));
+
+                    // ✅ Καθαρισμός ανοιχτών modals/παραθύρων αν η επιλεγμένη παραγγελία ακυρώθηκε/διαγράφηκε
+                    if (App.selectedOrderId && !activeIdSet.has(String(App.selectedOrderId))) {
+                        ['actionModal', 'treatModal', 'qrPaymentModal'].forEach(mid => {
+                            const m = document.getElementById(mid);
+                            if (m) m.style.display = 'none';
+                        });
+                        App.selectedOrderId = null;
+                    }
+                    if (App.updatingOrderId && !activeIdSet.has(String(App.updatingOrderId))) {
+                        if (typeof App.cancelUpdate === 'function') App.cancelUpdate();
+                    }
+                    document.querySelectorAll('.order-window').forEach(winEl => {
+                        if (winEl.id && winEl.id.startsWith('win-') && !activeIdSet.has(winEl.id.slice(4))) {
+                            winEl.remove();
+                        }
+                    });
+
+                    const myCount = App.allActiveOrders.filter(o => o.from === userData.name).length;
                     UI.updateBadge(myCount);
                     if(document.getElementById('myOrdersOverlay').style.display === 'flex') UI.filterOrders();
+                });
+
+                // ✅ Άμεσος καθαρισμός ακυρωμένης παραγγελίας & ήχου στο Προσωπικό (Σερβιτόροι)
+                socket.on('order-cancelled', (data) => {
+                    if (!data || data.id === undefined || data.id === null) return;
+                    const cancelledId = String(data.id);
+                    App.allActiveOrders = (App.allActiveOrders || []).filter(o => String(o.id) !== cancelledId);
+
+                    const openWin = document.getElementById(`win-${cancelledId}`);
+                    if (openWin) openWin.remove();
+
+                    if (App.selectedOrderId && String(App.selectedOrderId) === cancelledId) {
+                        ['actionModal', 'treatModal', 'qrPaymentModal'].forEach(mid => {
+                            const m = document.getElementById(mid);
+                            if (m) m.style.display = 'none';
+                        });
+                        App.selectedOrderId = null;
+                    }
+                    if (App.updatingOrderId && String(App.updatingOrderId) === cancelledId) {
+                        if (typeof App.cancelUpdate === 'function') App.cancelUpdate();
+                    }
+
+                    const hasRemainingPending = App.allActiveOrders.some(o => o && o.status === 'pending');
+                    if (!hasRemainingPending) {
+                        if (window.AudioEngine) window.AudioEngine.stopAlarm();
+                        const bell = document.getElementById('staffBellBtn');
+                        if (bell) {
+                            bell.style.display = 'none';
+                            bell.classList.remove('ringing');
+                        }
+                        const alarmOverlay = document.getElementById('alarmOverlay');
+                        if (alarmOverlay) alarmOverlay.style.display = 'none';
+                    }
+
+                    const myCount = App.allActiveOrders.filter(o => o.from === userData.name).length;
+                    UI.updateBadge(myCount);
+                    if (document.getElementById('myOrdersOverlay').style.display === 'flex') UI.filterOrders();
                 });
             },
 

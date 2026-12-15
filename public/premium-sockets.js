@@ -262,6 +262,17 @@ export function initPremiumSockets(App, userData) {
                 setChecked('switchShiftHygieneEnabled', settings.shiftHygiene.enabled !== false);
             }
 
+            if (settings.cardPayments && typeof settings.cardPayments === 'object') {
+                const acceptCard = settings.cardPayments.acceptCard !== false;
+                const acceptCardDelivery = acceptCard && settings.cardPayments.acceptCardDelivery !== false;
+                App.cardPaymentsSettings = { acceptCard, acceptCardDelivery };
+                setChecked('switchAcceptCard', acceptCard);
+                setChecked('switchAcceptCardDelivery', acceptCardDelivery);
+                if (typeof App.updateCardPaymentsModalUI === 'function') {
+                    App.updateCardPaymentsModalUI();
+                }
+            }
+
             if (window.App && window.App.applyFeatureVisibility) window.App.applyFeatureVisibility();
         }
     });
@@ -380,6 +391,22 @@ export function initPremiumSockets(App, userData) {
         // ✅ FRONTEND AUTO-HEAL 2: Διατήρηση των τοπικών φακέλων κλήσης για να μην τους σβήνει ο Server!
         const fakeOrders = (App.activeOrders || []).filter(o => o.isFakeCall);
         App.activeOrders = [...orders, ...fakeOrders];
+
+        // ✅ Καθαρισμός «φαντασμάτων» ανοιχτών παραθύρων για παραγγελίες που διαγράφηκαν/ακυρώθηκαν
+        const activeIdSet = new Set(App.activeOrders.map(o => String(o.id)));
+        document.querySelectorAll('.order-window').forEach(winEl => {
+            if (winEl.id && winEl.id.startsWith('win-')) {
+                const winOrderId = winEl.id.slice(4);
+                if (!activeIdSet.has(winOrderId)) {
+                    winEl.remove();
+                }
+            }
+        });
+        if (App.currentAssignOrderId && !activeIdSet.has(String(App.currentAssignOrderId))) {
+            const assignModal = document.getElementById('deliveryAssignModal');
+            if (assignModal) assignModal.style.display = 'none';
+            App.currentAssignOrderId = null;
+        }
         
         if (typeof App.renderDesktopIcons === 'function') {
             App.renderDesktopIcons(App.activeOrders);
@@ -455,6 +482,33 @@ export function initPremiumSockets(App, userData) {
             if (App.autoPrint && data.status === 'cooking') {
                 App.printOrder(data.id);
             }
+        }
+    });
+
+    // ✅ Άμεσος καθαρισμός ακυρωμένης παραγγελίας σε όλα τα τερματικά Πάσου/Διαχείρισης
+    socket.on('order-cancelled', (data) => {
+        if (!data || data.id === undefined || data.id === null) return;
+        const cancelledId = String(data.id);
+        App.activeOrders = (App.activeOrders || []).filter(o => String(o.id) !== cancelledId);
+
+        const openWin = document.getElementById(`win-${cancelledId}`);
+        if (openWin) openWin.remove();
+
+        if (App.currentAssignOrderId && String(App.currentAssignOrderId) === cancelledId) {
+            const assignModal = document.getElementById('deliveryAssignModal');
+            if (assignModal) assignModal.style.display = 'none';
+            App.currentAssignOrderId = null;
+        }
+
+        const hasRemainingPending = App.activeOrders.some(o => o && o.status === 'pending');
+        if (!hasRemainingPending) {
+            if (window.AudioEngine) window.AudioEngine.stopAlarm();
+            const bell = document.getElementById('adminBellBtn');
+            if (bell) bell.style.display = 'none';
+        }
+
+        if (typeof App.renderDesktopIcons === 'function') {
+            App.renderDesktopIcons(App.activeOrders);
         }
     });
 

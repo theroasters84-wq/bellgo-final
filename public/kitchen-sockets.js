@@ -262,7 +262,38 @@ export function initKitchenSockets(App, userData) {
         });
         App.isInitialized = true; // Mark as initialized after first batch
         App.activeOrders = orders;
+
+        // ✅ Καθαρισμός «φαντασμάτων» ανοιχτών παραθύρων για παραγγελίες που ακυρώθηκαν/έκλεισαν
+        const activeIdSet = new Set((orders || []).map(o => String(o.id)));
+        document.querySelectorAll('.order-window').forEach(winEl => {
+            if (winEl.id && winEl.id.startsWith('win-')) {
+                const winOrderId = winEl.id.slice(4);
+                if (!activeIdSet.has(winOrderId)) {
+                    winEl.remove();
+                }
+            }
+        });
+
         App.renderDesktopIcons(orders);
+    });
+
+    // ✅ Άμεσος καθαρισμός ακυρωμένης παραγγελίας στην Κουζίνα
+    socket.on('order-cancelled', (data) => {
+        if (!data || data.id === undefined || data.id === null) return;
+        const cancelledId = String(data.id);
+        App.activeOrders = (App.activeOrders || []).filter(o => String(o.id) !== cancelledId);
+
+        const openWin = document.getElementById(`win-${cancelledId}`);
+        if (openWin) openWin.remove();
+
+        const hasRemainingPending = App.activeOrders.some(o => o && o.status === 'pending');
+        if (!hasRemainingPending && window.AudioEngine) {
+            window.AudioEngine.stopAlarm();
+        }
+
+        if (typeof App.renderDesktopIcons === 'function') {
+            App.renderDesktopIcons(App.activeOrders);
+        }
     });
 
     // ✅ IMMEDIATE STATUS CHANGE (Fixes delays)

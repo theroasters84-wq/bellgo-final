@@ -2,9 +2,9 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebas
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, sendSignInLinkToEmail, isSignInWithEmailLink, signInWithEmailLink } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 import { getMessaging, getToken } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
 import { firebaseConfig, vapidKey } from './config.js';
-import { ReserveTable } from './reserve-table.js?v=6';
+import { ReserveTable } from './reserve-table.js?v=7';
 import { I18n, PushNotifications } from './shared-utils.js';
-import { initSockets } from './socket-client.js';
+import { initSockets } from './socket-client.js?v=2';
 
 let customerSwRegPromise = null;
 if ('serviceWorker' in navigator) {
@@ -79,51 +79,36 @@ const params = new URLSearchParams(window.location.search);
 let TARGET_STORE = params.get('store');
 let TABLE_ID = params.get('table'); // ✅ Get Table ID
 
-// ✅ Check if returning from payment (restore table mode)
-if (params.get('payment_status')) {
-    const savedMode = localStorage.getItem('bellgo_return_mode');
-    if (savedMode === 'dinein') {
-        TABLE_ID = localStorage.getItem('bellgo_return_table');
-    }
-}
-
 // ✅ ΑΥΤΟΝΟΜΙΑ QR: Το URL καθορίζει την κατάσταση
 if (TABLE_ID) {
     // 1. Αν το URL έχει τραπέζι, επιβάλλουμε Dine-In
-    
-    // ✅ FIX: Ανίχνευση νέας σάρωσης (Scan) vs Refresh vs Payment Return
-    const isPaymentReturn = params.get('payment_status');
     const isNewSession = !sessionStorage.getItem('bellgo_session_active');
-
     let currentDetails = JSON.parse(localStorage.getItem('bellgo_customer_info') || 'null');
-    
-    if (!isPaymentReturn) {
-        // ✅ FIX: Καθαρίζουμε την επιλογή σε κάθε ανανέωση για να βγαίνει ΠΑΝΤΑ το αρχικό μενού
-        sessionStorage.removeItem('bellgo_table_choice_made');
 
-        // Αν είναι νέα καρτέλα (Scan) ή αν άλλαξε το τραπέζι -> Reset Covers
-        if (isNewSession || (currentDetails && currentDetails.table !== TABLE_ID)) {
-            sessionStorage.setItem('bellgo_session_active', 'true');
-            
-            if (currentDetails && currentDetails.table !== TABLE_ID) {
-                console.log("🔄 Table Change Detected: Clearing old orders!");
-                localStorage.removeItem('bellgo_active_orders');
-            }
-            
-            if (currentDetails) {
-                console.log("🔄 New Scan or Table Change: Resetting Covers");
-                delete currentDetails.covers; // Force ask for covers
-                currentDetails.table = TABLE_ID;
-                currentDetails.type = 'dinein';
-                localStorage.setItem('bellgo_customer_info', JSON.stringify(currentDetails));
-            }
+    // ✅ FIX: Καθαρίζουμε την επιλογή σε κάθε ανανέωση για να βγαίνει ΠΑΝΤΑ το αρχικό μενού
+    sessionStorage.removeItem('bellgo_table_choice_made');
+
+    // Αν είναι νέα καρτέλα (Scan) ή αν άλλαξε το τραπέζι -> Reset Covers
+    if (isNewSession || (currentDetails && currentDetails.table !== TABLE_ID)) {
+        sessionStorage.setItem('bellgo_session_active', 'true');
+        
+        if (currentDetails && currentDetails.table !== TABLE_ID) {
+            console.log("🔄 Table Change Detected: Clearing old orders!");
+            localStorage.removeItem('bellgo_active_orders');
+        }
+        
+        if (currentDetails) {
+            console.log("🔄 New Scan or Table Change: Resetting Covers");
+            delete currentDetails.covers; // Force ask for covers
+            currentDetails.table = TABLE_ID;
+            currentDetails.type = 'dinein';
+            localStorage.setItem('bellgo_customer_info', JSON.stringify(currentDetails));
         }
     }
 } else {
-    // 2. Αν το URL ΔΕΝ έχει τραπέζι (και δεν επιστρέφουμε από πληρωμή)
-    // Τότε θεωρούμε ότι είναι Delivery/Takeaway QR και ΚΑΘΑΡΙΖΟΥΜΕ το τραπέζι
+    // 2. Αν το URL ΔΕΝ έχει τραπέζι -> Delivery/Takeaway QR και ΚΑΘΑΡΙΖΟΥΜΕ το τραπέζι
     let currentDetails = JSON.parse(localStorage.getItem('bellgo_customer_info') || 'null');
-    if (!params.get('payment_status') && currentDetails && currentDetails.type === 'dinein') {
+    if (currentDetails && currentDetails.type === 'dinein') {
         console.log("🔄 Delivery QR Detected: Clearing Table Session");
         currentDetails.type = 'delivery';
         delete currentDetails.table;
@@ -190,11 +175,10 @@ try {
 
 // (ΑΦΑΙΡΕΘΗΚΕ Η ΑΥΤΟΜΑΤΗ ΕΠΑΝΑΦΟΡΑ ΤΡΑΠΕΖΙΟΥ ΓΙΑ ΝΑ ΛΕΙΤΟΥΡΓΕΙ ΤΟ DELIVERY QR)
 
-let storeHasStripe = false;
-window.storeHasStripe = false; // ✅ Expose for ReserveTable
+let cardPaymentsSettings = { acceptCard: true, acceptCardDelivery: true };
+window.cardPaymentsSettings = cardPaymentsSettings; // ✅ Expose for ReserveTable
 const ORDER_TIMEOUT_MS = 30 * 60 * 1000; // ✅ 30 Minutes Timeout
 let googleMapsUrl = "";
-let hasCheckedStripe = false; // ✅ Flag για να μην ελέγχουμε διπλά
 
 // --- I18N LOGIC (ΠΟΛΥΓΛΩΣΣΙΚΟΤΗΤΑ) ---
 const t = (key) => {
@@ -718,12 +702,12 @@ window.App = {
         const now = Date.now();
         const TWELVE_HOURS = 12 * 60 * 60 * 1000;
         
-        // Filter out 'ready' orders older than 1 hour AND any order older than 12 hours
+        // Filter out 'ready'/'completed'/'cancelled' orders older than 30 mins AND any order older than 12 hours
         activeOrders = activeOrders.filter(o => {
             if (!o || typeof o !== 'object') return false; // ✅ Safety Check for corrupted data
             if ((now - o.timestamp) > TWELVE_HOURS) return false; // Safety cleanup
-            if (o.status === 'ready' || o.status === 'completed') { // ✅ Handle completed/closed orders
-                const timeRef = o.readyTime || o.timestamp;
+            if (o.status === 'ready' || o.status === 'completed' || o.status === 'cancelled') { // ✅ Handle completed/cancelled orders
+                const timeRef = o.cancelledAt || o.readyTime || o.timestamp;
                 return (now - timeRef) < ORDER_TIMEOUT_MS;
             }
             return true;
@@ -739,117 +723,6 @@ window.App = {
         }
     },
 
-    // --- STRIPE RETURN HANDLER (VERIFIED SERVER-SIDE) ---
-    checkStripeReturn: async () => {
-        const urlP = new URLSearchParams(window.location.search);
-        const status = urlP.get('payment_status');
-        const sessionId = urlP.get('session_id');
-        const dataParam = urlP.get('data'); // ✅ Ανάκτηση δεδομένων από το URL (για iOS PWA fix)
-
-        const cleanPaymentUrl = () => {
-            const newParams = new URLSearchParams(window.location.search);
-            newParams.delete('payment_status');
-            newParams.delete('session_id');
-            newParams.delete('data');
-            const newSearch = newParams.toString();
-            const cleanUrl = window.location.pathname + (newSearch ? '?' + newSearch : '');
-            window.history.replaceState({}, document.title, cleanUrl);
-        };
-
-        if (status === 'success') {
-            if (!sessionId) {
-                cleanPaymentUrl();
-                alert(t('payment_verify_error') || "⚠️ Δεν ήταν δυνατή η επιβεβαίωση της πληρωμής (λείπει το αναγνωριστικό συνεδρίας).");
-                return;
-            }
-
-            try {
-                const forceLive = localStorage.getItem('use_live_backend') === 'true';
-                const isLocal = !window.location.hostname.includes('onrender.com');
-                const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
-
-                const verifyRes = await fetch(`${baseUrl}/verify-order-payment`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sessionId: sessionId, storeName: TARGET_STORE })
-                });
-                const verifyData = await verifyRes.json();
-
-                if (!verifyRes.ok || !verifyData || !verifyData.verified) {
-                    if (verifyData && verifyData.alreadyUsed) {
-                        localStorage.removeItem('bellgo_temp_card_order');
-                        cleanPaymentUrl();
-                        return;
-                    }
-                    cleanPaymentUrl();
-                    alert((t('payment_verify_error') || "⚠️ Η πληρωμή δεν επιβεβαιώθηκε: ") + ((verifyData && verifyData.error) || "Άγνωστο σφάλμα."));
-                    return;
-                }
-
-                if (verifyData.alreadyRecorded) {
-                    // ✅ Η παραγγελία έχει ήδη καταγραφεί server-side από το Stripe webhook — αποφυγή διπλής αποστολής
-                    const syncedId = verifyData.orderId || Date.now();
-                    const syncedText = verifyData.orderText || verifyData.items || '';
-                    if (!activeOrders.some(o => o.id == syncedId)) {
-                        activeOrders.push({
-                            id: syncedId,
-                            status: 'pending',
-                            timestamp: typeof syncedId === 'number' ? syncedId : Date.now(),
-                            text: syncedText
-                        });
-                        localStorage.setItem('bellgo_active_orders', JSON.stringify(activeOrders));
-                    }
-                    localStorage.removeItem('bellgo_temp_card_order');
-                    App.cartItems = [];
-                    const notesEl = document.getElementById('orderText');
-                    if (notesEl) notesEl.value = '';
-                    App.handleInput();
-                    App.updateStatusUI(true);
-                    alert(t('payment_success_msg') || "Η πληρωμή ολοκληρώθηκε και η παραγγελία εστάλη!\nΜπορείτε να επιστρέψετε στην εφαρμογή.");
-                    cleanPaymentUrl();
-                    return;
-                }
-
-                let itemsToSend = null;
-                // 1. Προτιμούμε τα επιβεβαιωμένα είδη από τον Server
-                if (verifyData.items) {
-                    itemsToSend = verifyData.items;
-                }
-                // 2. Fallback από το URL (για iOS PWA -> Browser redirect)
-                else if (dataParam) {
-                    try { itemsToSend = decodeURIComponent(dataParam); } catch (e) { itemsToSend = dataParam; }
-                }
-                // 3. Fallback από LocalStorage
-                else {
-                    const saved = localStorage.getItem('bellgo_temp_card_order');
-                    if (saved) {
-                        try { itemsToSend = JSON.parse(saved).items; } catch (e) {}
-                    }
-                }
-
-                if (itemsToSend) {
-                    // ✅ SEND ORDER ONLY AFTER SERVER-SIDE STRIPE VERIFICATION
-                    App.sendOrder(itemsToSend, '💳 ΚΑΡΤΑ (PAID) ✅', {
-                        stripeSessionId: sessionId,
-                        stripePaymentIntentId: verifyData.paymentIntentId || null
-                    });
-                    localStorage.removeItem('bellgo_temp_card_order');
-                    alert(t('payment_success_msg') || "Η πληρωμή ολοκληρώθηκε και η παραγγελία εστάλη!\nΜπορείτε να επιστρέψετε στην εφαρμογή.");
-                } else {
-                    alert(t('payment_success_no_items') || "Η πληρωμή επιβεβαιώθηκε, αλλά δεν βρέθηκαν τα είδη της παραγγελίας στη συσκευή. Επικοινωνήστε με το κατάστημα.");
-                }
-                cleanPaymentUrl();
-            } catch (e) {
-                console.error("Stripe Verification Error:", e);
-                alert(t('server_connection_error') || "Σφάλμα σύνδεσης κατά την επιβεβαίωση της πληρωμής. Δοκιμάστε να ανανεώσετε τη σελίδα.");
-            }
-        } else if (status === 'cancel') {
-            localStorage.removeItem('bellgo_temp_card_order');
-            cleanPaymentUrl();
-            alert(t('payment_cancelled_msg') || "Η πληρωμή ακυρώθηκε.");
-        }
-    },
-
     connectSocket: () => {
 
         const ctx = {
@@ -860,10 +733,13 @@ window.App = {
             get customerDetails() { return customerDetails; },
             get activeOrders() { return activeOrders; },
             set activeOrders(val) { activeOrders = val; },
-            get hasCheckedStripe() { return hasCheckedStripe; },
-            set hasCheckedStripe(val) { hasCheckedStripe = val; },
-            get storeHasStripe() { return storeHasStripe; },
-            set storeHasStripe(val) { storeHasStripe = val; },
+            get cardPaymentsSettings() { return cardPaymentsSettings; },
+            set cardPaymentsSettings(val) {
+                cardPaymentsSettings = (val && typeof val === 'object')
+                    ? { acceptCard: val.acceptCard !== false, acceptCardDelivery: val.acceptCard !== false && val.acceptCardDelivery !== false }
+                    : { acceptCard: true, acceptCardDelivery: true };
+                window.cardPaymentsSettings = cardPaymentsSettings;
+            },
             get googleMapsUrl() { return googleMapsUrl; },
             set googleMapsUrl(val) { googleMapsUrl = val; },
             t: t,
@@ -1241,8 +1117,89 @@ window.App = {
         }
     },
 
+    getCurrentOrderMode: () => {
+        if (isDineIn) return 'dinein';
+        if (customerDetails && customerDetails.type === 'pickup') return 'pickup';
+        return 'delivery';
+    },
+
+    getCardAvailability: () => {
+        const cfg = cardPaymentsSettings || { acceptCard: true, acceptCardDelivery: true };
+        const acceptCard = cfg.acceptCard !== false;
+        const acceptCardDelivery = acceptCard && cfg.acceptCardDelivery !== false;
+        const mode = App.getCurrentOrderMode();
+
+        if (!acceptCard) {
+            return {
+                allowed: false,
+                reason: 'store_disabled',
+                btnText: `💳 ${t('card_unavailable_store') || 'ΚΑΡΤΑ (ΜΗ ΔΙΑΘΕΣΙΜΗ)'}`,
+                notice: t('card_not_accepted_msg') || 'ℹ️ Το κατάστημα δεν δέχεται πληρωμές με κάρτα αυτή τη στιγμή. Μπορείτε να πληρώσετε με μετρητά.'
+            };
+        }
+
+        if (mode === 'delivery' && !acceptCardDelivery) {
+            return {
+                allowed: false,
+                reason: 'delivery_disabled',
+                btnText: `💳 ${t('card_unavailable_delivery') || 'ΚΑΡΤΑ (ΜΗ ΔΙΑΘΕΣΙΜΗ ΣΤΟ DELIVERY)'}`,
+                notice: t('card_not_accepted_delivery_msg') || 'ℹ️ Η πληρωμή με κάρτα δεν είναι διαθέσιμη για Delivery. Παρακαλώ επιλέξτε Μετρητά.'
+            };
+        }
+
+        if (mode === 'delivery') {
+            return {
+                allowed: true,
+                methodLabel: '💳 ΚΑΡΤΑ (Ασύρματο POS)',
+                btnText: `💳 ${t('card_pos_delivery') || 'ΚΑΡΤΑ (Ασύρματο POS στην παράδοση)'}`,
+                notice: t('card_pos_delivery_notice') || 'ℹ️ Δεν γίνεται online χρέωση. Θα πληρώσετε με κάρτα στο ασύρματο POS κατά την παράδοση.'
+            };
+        }
+
+        if (mode === 'pickup') {
+            return {
+                allowed: true,
+                methodLabel: '💳 ΚΑΡΤΑ (POS στο κατάστημα)',
+                btnText: `💳 ${t('card_pos_pickup') || 'ΚΑΡΤΑ (POS στο κατάστημα)'}`,
+                notice: t('card_pos_pickup_notice') || 'ℹ️ Δεν γίνεται online χρέωση. Θα πληρώσετε με κάρτα στο POS κατά την παραλαβή.'
+            };
+        }
+
+        return {
+            allowed: true,
+            methodLabel: '💳 ΚΑΡΤΑ (POS στο τραπέζι)',
+            btnText: `💳 ${t('card_pos_table') || 'ΚΑΡΤΑ (POS στο τραπέζι)'}`,
+            notice: t('card_pos_table_notice') || 'ℹ️ Δεν γίνεται online χρέωση. Θα πληρώσετε με κάρτα στο ασύρματο POS στο τραπέζι.'
+        };
+    },
+
+    updateCardPaymentUI: () => {
+        const btnCard = document.getElementById('payCard');
+        const noticeEl = document.getElementById('cardPaymentNotice');
+        const cardState = App.getCardAvailability();
+
+        if (btnCard) {
+            btnCard.disabled = !cardState.allowed;
+            btnCard.innerHTML = cardState.btnText;
+            btnCard.style.opacity = cardState.allowed ? '1' : '0.55';
+            btnCard.style.cursor = cardState.allowed ? 'pointer' : 'not-allowed';
+        }
+        if (noticeEl) {
+            noticeEl.style.display = 'block';
+            noticeEl.innerText = cardState.notice;
+            if (cardState.allowed) {
+                noticeEl.style.background = '#f0fdf4';
+                noticeEl.style.border = '1px solid #bbf7d0';
+                noticeEl.style.color = '#166534';
+            } else {
+                noticeEl.style.background = '#fef2f2';
+                noticeEl.style.border = '1px solid #fecaca';
+                noticeEl.style.color = '#991b1b';
+            }
+        }
+    },
+
     handleInput: () => {
-        let validForCard = App.cartItems.length > 0;
         let total = 0;
         let totalItems = 0;
 
@@ -1250,8 +1207,6 @@ window.App = {
             totalItems += item.qty;
             if (item.hasPrice && item.price !== null && !isNaN(item.price)) {
                 total += item.qty * item.price;
-            } else {
-                validForCard = false;
             }
         }
         
@@ -1267,20 +1222,7 @@ window.App = {
         }
 
         document.getElementById('liveTotal').innerText = `${t('total') || 'ΣΥΝΟΛΟ'}: ${total.toFixed(2)}€`;
-        const btnCard = document.getElementById('payCard');
-        if (btnCard) {
-            if (validForCard && total > 0 && storeHasStripe) {
-                btnCard.disabled = false;
-                btnCard.innerHTML = `💳 ${t('card') || 'ΚΑΡΤΑ'}`;
-            } else {
-                btnCard.disabled = true;
-                if (!storeHasStripe) {
-                    btnCard.innerHTML = t('card_inactive') || '💳 ΚΑΡΤΑ (ΜΗ ΕΝΕΡΓΗ)';
-                } else {
-                    btnCard.innerHTML = t('card_unavailable') || '💳 ΜΗ ΔΙΑΘΕΣΙΜΗ';
-                }
-            }
-        }
+        App.updateCardPaymentUI();
 
         // ✅ Render visual cart
         if (App.renderVisualCart) App.renderVisualCart();
@@ -1396,36 +1338,27 @@ window.App = {
         const items = App.buildOrderPayload();
         if (!items) return alert(t('empty_cart') || 'Το καλάθι είναι άδειο!');
         App.handleInput();
+        App.updateCardPaymentUI();
         document.getElementById('paymentOverlay').style.display = 'flex';
-        
-        // ✅ NEW: Δυναμική προσθήκη επιλογής "POS" για τον πελάτη (Delivery/Takeaway)
-        const overlay = document.getElementById('paymentOverlay');
-        const box = overlay.querySelector('.modal-box') || overlay.firstElementChild;
-        if (box && !document.getElementById('btnPayWithPosDyn')) {
-             const btnPos = document.createElement('button');
-             btnPos.id = 'btnPayWithPosDyn';
-             btnPos.style.cssText = "background:#10B981; color:white; border:none; padding:15px; border-radius:10px; font-weight:bold; font-size:16px; width:100%; margin-bottom:10px; cursor:pointer; box-shadow:0 4px 10px rgba(16,185,129,0.3);";
-             btnPos.innerText = "📱 " + (t('pay_with_pos') || "ΚΑΡΤΑ / POS (ΣΤΟΝ ΧΩΡΟ)");
-             btnPos.onclick = () => { App.confirmPayment('💳 ΚΑΡΤΑ (POS)'); };
-             
-             const cancelBtn = Array.from(box.children).find(el => (el.innerText || '').includes('ΑΚΥΡΟ') || (el.innerText || '').includes('CANCEL'));
-             if (cancelBtn) {
-                 box.insertBefore(btnPos, cancelBtn);
-             } else {
-                 box.appendChild(btnPos);
-             }
-        }
     },
 
     confirmPayment: (method) => {
         const items = App.buildOrderPayload();
-        if(method === '💳 ΚΑΡΤΑ') {
-            App.payWithCard(items);
-        } else {
-            // ✅ FIX: Κλείσιμο παραθύρου ΠΡΙΝ την αποστολή για να μην κολλάει
-            document.getElementById('paymentOverlay').style.display = 'none';
-            App.sendOrder(items, method);
+        if (!items) return alert(t('empty_cart') || 'Το καλάθι είναι άδειο!');
+
+        let finalMethod = method;
+        if (method === 'card' || (typeof method === 'string' && method.includes('ΚΑΡΤΑ'))) {
+            const cardState = App.getCardAvailability();
+            if (!cardState.allowed) {
+                alert(cardState.notice);
+                return;
+            }
+            finalMethod = cardState.methodLabel;
         }
+
+        // ✅ Κλείσιμο παραθύρου ΠΡΙΝ την αποστολή (ενημερωτική επιλογή πληρωμής, χωρίς Stripe προπληρωμή)
+        document.getElementById('paymentOverlay').style.display = 'none';
+        App.sendOrder(items, finalMethod);
     },
 
     buildFullOrderText: (items, method) => {
@@ -1441,54 +1374,7 @@ window.App = {
         }
     },
 
-    payWithCard: async (items) => {
-        const totalAmount = App.handleInput();
-        if(totalAmount <= 0) return alert(t('amount_error') || "Σφάλμα ποσού.");
-        
-        // ✅ FIX: Αποθήκευση κατάστασης (Τραπέζι/Delivery) πριν την πληρωμή
-        if (isDineIn) {
-            localStorage.setItem('bellgo_return_mode', 'dinein');
-            localStorage.setItem('bellgo_return_table', window.tableNumber);
-        } else {
-            localStorage.setItem('bellgo_return_mode', 'delivery');
-        }
-
-        localStorage.setItem('bellgo_temp_card_order', JSON.stringify({ items: items, amount: totalAmount }));
-        const isNative = !!window.Capacitor || /Android.*wv/.test(window.navigator.userAgent); // ✅ Detect Native
-        const preparedOrderText = App.buildFullOrderText(items, '💳 ΚΑΡΤΑ (PAID) ✅');
-        const preparedOrderId = Date.now();
-        const preparedCustomerName = (customerDetails && customerDetails.name) ? customerDetails.name : 'Πελάτης';
-        const preparedOrderMode = isDineIn ? 'dinein' : ((customerDetails && customerDetails.type) || 'delivery');
-        try {
-            const forceLive = localStorage.getItem('use_live_backend') === 'true';
-            const isLocal = !window.location.hostname.includes('onrender.com');
-            const baseUrl = (isLocal && !forceLive) ? "" : "https://bellgo-final.onrender.com";
-
-            const res = await fetch(`${baseUrl}/create-order-payment`, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    amount: totalAmount,
-                    storeName: TARGET_STORE,
-                    items: items,
-                    isNative: isNative,
-                    orderText: preparedOrderText,
-                    customerName: preparedCustomerName,
-                    orderMode: preparedOrderMode,
-                    table: isDineIn ? window.tableNumber : null,
-                    covers: (isDineIn && customerDetails) ? customerDetails.covers : null,
-                    existingOrderId: App.existingOrderId || null,
-                    orderId: preparedOrderId,
-                    customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
-                })
-            });
-            const data = await res.json();
-            if(data.url) { window.location.href = data.url; } 
-            else { alert((t('payment_error') || "Σφάλμα πληρωμής: ") + (data.error || "Άγνωστο")); }
-        } catch(e) { alert(t('server_connection_error') || "Σφάλμα σύνδεσης με τον Server."); }
-    },
-
-    sendOrder: (items, method, paymentMeta = null) => {
+    sendOrder: (items, method) => {
         // ✅ FIX: Safety Check for Customer Details
         if (!customerDetails) {
             alert(t('missing_customer_details_error') || "⚠️ Σφάλμα: Λείπουν τα στοιχεία πελάτη. Η σελίδα θα ανανεωθεί.");
@@ -1505,11 +1391,7 @@ window.App = {
                 items: items,
                 customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
             };
-            if (paymentMeta && paymentMeta.stripeSessionId) {
-                addPayload.stripeSessionId = paymentMeta.stripeSessionId;
-            }
             window.socket.emit('add-items', addPayload);
-            // alert(t('order_sent') || 'Η παραγγελία εστάλη!'); // ✅ Αφαιρέθηκε το popup
             App.existingOrderId = null; // Reset
             App.cartItems = [];
             document.getElementById('orderText').value = ''; 
@@ -1526,12 +1408,6 @@ window.App = {
             id: newOrder.id,
             customerToken: PushNotifications.getPendingTokenValue() || localStorage.getItem('fcm_token') || null
         };
-        if (paymentMeta && paymentMeta.stripeSessionId) {
-            orderPayload.stripeSessionId = paymentMeta.stripeSessionId;
-        }
-        if (paymentMeta && paymentMeta.stripePaymentIntentId) {
-            orderPayload.stripePaymentIntentId = paymentMeta.stripePaymentIntentId;
-        }
         window.socket.emit('new-order', orderPayload);
         App.updateStatusUI(true); 
         App.cartItems = [];
@@ -1592,6 +1468,11 @@ window.App = {
                         icon = '🛵'; statusText = t('status_ready') || 'Έρχεται!'; subText = t('status_ready_desc') || 'Πατήστε για απόκρυψη';
                     }
                     color = '#00E676'; // Green
+                } else if (order.status === 'cancelled') {
+                    icon = '❌';
+                    statusText = t('status_cancelled') || 'Ακυρώθηκε';
+                    subText = order.cancelMessage || t('order_cancelled_msg') || 'Η παραγγελία σου ακυρώθηκε από το κατάστημα';
+                    color = '#EF4444'; // Red
                 } else if (order.status === 'completed') {
                     icon = '✅'; statusText = t('status_completed') || 'Ολοκληρώθηκε'; subText = t('status_completed_desc') || 'Η παραγγελία έκλεισε.'; color = '#888'; // Grey
                 }
@@ -1614,7 +1495,7 @@ window.App = {
 
                 el.querySelector('.btn-dismiss').onclick = (e) => {
                     e.stopPropagation();
-                    if (order.status !== 'ready' && order.status !== 'completed' && !confirm(t('hide_order_confirm') || "Απόκρυψη παραγγελίας;")) return;
+                    if (order.status !== 'ready' && order.status !== 'completed' && order.status !== 'cancelled' && !confirm(t('hide_order_confirm') || "Απόκρυψη παραγγελίας;")) return;
                     App.dismissOrder(order.id);
                 };
                 
@@ -1628,6 +1509,7 @@ window.App = {
             const latest = activeOrders[0];
             if (latest.status === 'ready') miniText.innerText = t('status_ready') || 'Έτοιμο';
             else if (latest.status === 'cooking') miniText.innerText = t('status_cooking') || 'Ετοιμάζεται';
+            else if (latest.status === 'cancelled') miniText.innerText = `❌ ${t('status_cancelled') || 'Ακυρώθηκε'}`;
             else if (latest.status === 'completed') miniText.innerText = "✅";
             else miniText.innerText = "...";
         } else if (miniText) {
@@ -1691,6 +1573,7 @@ window.App = {
         }
 
         activeOrders.forEach(o => {
+            if (o.status === 'cancelled') return;
             const lines = o.text.split('\n');
             let orderHtml = `<div style="margin-bottom:15px; padding-bottom:10px; border-bottom:1px solid #e5e7eb;">`;
             orderHtml += `<div style="font-size:12px; color:#6b7280; margin-bottom:8px; font-weight:bold;">🕒 ${new Date(o.timestamp).toLocaleTimeString('el-GR', {hour: '2-digit', minute:'2-digit'})}</div>`;

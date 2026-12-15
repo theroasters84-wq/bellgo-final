@@ -410,6 +410,13 @@ module.exports = function(socket, context, getMyStore) {
                 ...data.shiftHygiene
             });
         }
+        if (isPlainObject(data.cardPayments)) {
+            const currentCardPayments = Logic.normalizeCardPaymentsSettings(store.settings.cardPayments);
+            store.settings.cardPayments = Logic.normalizeCardPaymentsSettings({
+                ...currentCardPayments,
+                ...data.cardPayments
+            });
+        }
         Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
     });
 };

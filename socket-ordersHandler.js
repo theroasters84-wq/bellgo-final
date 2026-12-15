@@ -1,11 +1,14 @@
 const Logic = require('./logic');
 
 module.exports = function(socket, context, getMyStore) {
-    const { io, storesData, activeUsers, db, admin, stripe, YOUR_DOMAIN, verifiedOrderSessions, pendingOrderSessions, processingStripeSessions } = context;
+    const { io, storesData, activeUsers, db, admin, stripe, YOUR_DOMAIN } = context;
 
-    // ✅ Κεντρικός μηχανισμός μείωσης αποθέματος (κοινός με Stripe webhook fallback)
+    // ✅ Κεντρικός μηχανισμός μείωσης & επαναφοράς αποθέματος
     const reduceStock = (store, text, actionName) => {
         return Logic.reduceStock(store, socket.store, text, actionName, io, db, storesData);
+    };
+    const restoreStock = (store, text, actionName) => {
+        return Logic.restoreStock(store, socket.store, text, actionName, io, db, storesData);
     };
 
     socket.on('new-order', async (data) => {
@@ -17,121 +20,30 @@ module.exports = function(socket, context, getMyStore) {
         if (!store.settings.statusCustomer && (callerRole === 'customer' || activeRole === 'customer')) return;
         let orderText = (typeof data === 'object' && data !== null && data.text !== undefined) ? String(data.text) : String(data); 
         const orderId = (typeof data === 'object' && data !== null && data.id) ? data.id : Date.now(); 
-        const stripeSessionId = (typeof data === 'object' && data !== null && typeof data.stripeSessionId === 'string') ? data.stripeSessionId.trim() : '';
-        const stripePaymentIntentId = (typeof data === 'object' && data !== null && typeof data.stripePaymentIntentId === 'string') ? data.stripePaymentIntentId.trim() : null;
         const incomingCustomerToken = (typeof data === 'object' && data !== null && typeof data.customerToken === 'string') ? data.customerToken.trim().slice(0, 512) : '';
         const resolvedCustomerToken = incomingCustomerToken || (callerRole === 'customer' ? (activeUsers[`${socket.store}_${socket.username}`]?.fcmToken || '') : '');
-        let acquiredSessionLock = false;
 
-        try {
-        // ✅ Προστασία από πλαστή δήλωση PAID από customer χωρίς επαληθευμένη Stripe συνεδρία + idempotency με webhook
-        if (callerRole === 'customer' && /\bPAID\b/i.test(orderText)) {
-            if (stripeSessionId && processingStripeSessions) {
-                if (processingStripeSessions.has(stripeSessionId)) {
-                    console.log(`ℹ️ [ORDER VERIFY] Session ${stripeSessionId} currently processed by webhook. Skipping duplicate client emit.`);
-                    return;
-                }
-                processingStripeSessions.add(stripeSessionId);
-                acquiredSessionLock = true;
+        // ✅ Η επιλογή «Κάρτα» από πελάτη είναι μόνο ενημέρωση (ασύρματο POS / στον χώρο) - όχι online προπληρωμή Stripe.
+        // Αποτροπή πλαστής δήλωσης PAID από πελάτη + έλεγχος ρυθμίσεων αποδοχής κάρτας του καταστήματος.
+        if (callerRole === 'customer') {
+            if (/\bPAID\b/i.test(orderText)) {
+                orderText = orderText
+                    .replace(/\(\s*PAID\s*\)/gi, '')
+                    .replace(/\bPAID\b/gi, '')
+                    .replace(/[ \t]{2,}/g, ' ')
+                    .trim();
             }
-
-            // ✅ Idempotency: Έλεγχος αν η πληρωμή καταχωρήθηκε ήδη server-side από το Stripe webhook
-            const persistedSession = (stripeSessionId && store.verifiedStripeSessions) ? store.verifiedStripeSessions[stripeSessionId] : null;
-            const existingBySession = stripeSessionId ? store.orders.find(o => o && o.stripeSessionId === stripeSessionId) : null;
-            if (stripeSessionId && ((persistedSession && persistedSession.orderSubmitted) || existingBySession)) {
-                if (persistedSession && persistedSession.submittedBy === 'webhook') {
-                    // Αν παλαιότερος client δεν είχε στείλει orderText στο /create-order-payment, εμπλουτίζουμε την ήδη καταχωρημένη παραγγελία χωρίς διπλοεγγραφή
-                    const targetOrder = existingBySession || store.orders.find(o => o.id == persistedSession.orderId);
-                    if (targetOrder && resolvedCustomerToken && !targetOrder.customerToken) {
-                        targetOrder.customerToken = resolvedCustomerToken;
-                    }
-                    if (targetOrder && targetOrder.needsClientDetails) {
-                        targetOrder.text = orderText;
-                        targetOrder.from = socket.username || targetOrder.from;
-                        targetOrder.needsClientDetails = false;
-                        targetOrder.structured = Logic.buildOrderStructuredData(targetOrder, {
-                            payment: {
-                                paid: true,
-                                method: 'card',
-                                source: 'stripe_webhook',
-                                stripeSessionId,
-                                stripePaymentIntentId: stripePaymentIntentId || targetOrder.stripePaymentIntentId || null
-                            }
-                        });
-                        persistedSession.needsClientDetails = false;
-                        persistedSession.orderText = orderText;
-                    }
-                    persistedSession.clientConfirmed = true;
-                    if (verifiedOrderSessions && verifiedOrderSessions.has(stripeSessionId)) {
-                        const memEntry = verifiedOrderSessions.get(stripeSessionId);
-                        memEntry.clientConfirmed = true;
-                        memEntry.needsClientDetails = false;
-                    }
-                    Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-                    console.log(`ℹ️ [ORDER VERIFY] Idempotent sync for webhook-recorded session ${stripeSessionId} in store ${socket.store}.`);
-                    return;
-                }
-                console.warn(`⛔ [PAYMENT] Duplicate PAID order emit blocked for already-used session ${stripeSessionId} in store ${socket.store}`);
+            const cardCfg = Logic.normalizeCardPaymentsSettings(store.settings && store.settings.cardPayments);
+            const orderHeader = orderText.includes('---') ? orderText.split('---')[0] : orderText.split('\n').slice(0, 7).join('\n');
+            const wantsCard = /💳|ΚΑΡΤΑ/i.test(orderHeader);
+            const isDeliveryOrder = orderHeader.includes('[DELIVERY');
+            if (wantsCard && !cardCfg.acceptCard) {
+                socket.emit('order-error', { id: orderId, error: 'Το κατάστημα δεν δέχεται πληρωμές με κάρτα αυτή τη στιγμή.' });
                 return;
             }
-
-            let paymentAuthorized = false;
-
-            if (stripeSessionId && verifiedOrderSessions && verifiedOrderSessions.has(stripeSessionId)) {
-                const sessionEntry = verifiedOrderSessions.get(stripeSessionId);
-                if (sessionEntry && sessionEntry.storeName === socket.store && !sessionEntry.orderSubmitted) {
-                    sessionEntry.orderSubmitted = true;
-                    sessionEntry.submittedBy = 'client';
-                    sessionEntry.orderId = orderId;
-                    if (!store.verifiedStripeSessions) store.verifiedStripeSessions = {};
-                    store.verifiedStripeSessions[stripeSessionId] = {
-                        ...(store.verifiedStripeSessions[stripeSessionId] || {}),
-                        verified: true,
-                        verifiedAt: sessionEntry.verifiedAt || Date.now(),
-                        paymentIntentId: stripePaymentIntentId || (store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].paymentIntentId) || null,
-                        orderSubmitted: true,
-                        submittedBy: 'client',
-                        clientConfirmed: true,
-                        orderId
-                    };
-                    paymentAuthorized = true;
-                }
-            } else if (stripeSessionId && stripeSessionId.startsWith('cs_') && stripe) {
-                try {
-                    const session = await stripe.checkout.sessions.retrieve(stripeSessionId);
-                    const metaStore = session && session.metadata && session.metadata.storeName
-                        ? String(session.metadata.storeName).toLowerCase().trim()
-                        : '';
-                    const alreadyUsed = store.verifiedStripeSessions && store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].orderSubmitted;
-                    if (session && session.payment_status === 'paid' && (!metaStore || metaStore === socket.store) && !alreadyUsed) {
-                        if (!store.verifiedStripeSessions) store.verifiedStripeSessions = {};
-                        store.verifiedStripeSessions[stripeSessionId] = {
-                            ...(store.verifiedStripeSessions[stripeSessionId] || {}),
-                            verified: true,
-                            verifiedAt: Date.now(),
-                            amountTotal: session.amount_total || 0,
-                            paymentIntentId: session.payment_intent || stripePaymentIntentId || null,
-                            orderSubmitted: true,
-                            submittedBy: 'client',
-                            clientConfirmed: true,
-                            orderId
-                        };
-                        paymentAuthorized = true;
-                    }
-                } catch (verifyErr) {
-                    console.error(`❌ [ORDER VERIFY] Stripe session check failed (${stripeSessionId}):`, verifyErr.message);
-                }
-            }
-
-            if (!paymentAuthorized) {
-                console.warn(`⛔ [PAYMENT] Rejected unverified customer PAID order in store ${socket.store} from ${socket.username || socket.id}`);
-                socket.emit('payment-error', { id: orderId, error: "Η online πληρωμή δεν επαληθεύτηκε από το Stripe." });
+            if (wantsCard && isDeliveryOrder && !cardCfg.acceptCardDelivery) {
+                socket.emit('order-error', { id: orderId, error: 'Η πληρωμή με κάρτα δεν είναι διαθέσιμη για Delivery.' });
                 return;
-            }
-
-            if (pendingOrderSessions) pendingOrderSessions.delete(stripeSessionId);
-            if (store.pendingStripeOrders && store.pendingStripeOrders[stripeSessionId]) {
-                delete store.pendingStripeOrders[stripeSessionId];
             }
         }
         
@@ -185,18 +97,8 @@ module.exports = function(socket, context, getMyStore) {
             }
             const newOrder = { id: orderId, text: orderText, from: socket.username, status: initialStatus, store: socket.store };
             if (startTime) newOrder.startTime = startTime;
-            if (stripeSessionId) newOrder.stripeSessionId = stripeSessionId;
-            if (stripePaymentIntentId) newOrder.stripePaymentIntentId = stripePaymentIntentId;
             if (resolvedCustomerToken) newOrder.customerToken = resolvedCustomerToken;
-            newOrder.structured = Logic.buildOrderStructuredData(newOrder, stripeSessionId ? {
-                payment: {
-                    paid: true,
-                    method: 'card',
-                    source: 'stripe_checkout',
-                    stripeSessionId,
-                    stripePaymentIntentId
-                }
-            } : {});
+            newOrder.structured = Logic.buildOrderStructuredData(newOrder);
             store.orders.push(newOrder);
             
             reduceStock(store, orderText, 'NEW-ORDER');
@@ -220,11 +122,6 @@ module.exports = function(socket, context, getMyStore) {
             }
         }
         Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
-        } finally {
-            if (acquiredSessionLock && processingStripeSessions && stripeSessionId) {
-                processingStripeSessions.delete(stripeSessionId);
-            }
-        }
       } catch (e) {
           console.error("❌ New Order Error:", e);
       }
@@ -233,10 +130,7 @@ module.exports = function(socket, context, getMyStore) {
     socket.on('add-items', (data) => {
         const store = getMyStore();
         if (!store || !data) return;
-        const { id, items, stripeSessionId, customerToken } = data;
-        if (stripeSessionId && store.verifiedStripeSessions && store.verifiedStripeSessions[stripeSessionId] && store.verifiedStripeSessions[stripeSessionId].orderSubmitted) {
-            return;
-        }
+        const { id, items, customerToken } = data;
         const existingOrder = store.orders.find(o => o.id == id);
         if (existingOrder) {
             const lines = (items || "").split('\n').filter(l => l.trim());
@@ -418,6 +312,105 @@ module.exports = function(socket, context, getMyStore) {
             o.startTime = Date.now();
             io.to(socket.store).emit('order-changed', { id: o.id, status: 'cooking', startTime: o.startTime });
             Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+        }
+    });
+
+    // ✅ Ακύρωση εισερχόμενης παραγγελίας από προσωπικό/διαχειριστή (χωρίς καταμέτρηση σε τζίρο/στατιστικά + επαναφορά αποθέματος + ειδοποίηση πελάτη)
+    socket.on('cancel-order', async (data) => {
+        try {
+            const store = getMyStore();
+            if (!store || !Logic.isStaffRole(socket.role)) {
+                if (store) console.warn(`⛔ [AUTH] Blocked 'cancel-order' from non-staff (${socket.username || socket.id}, role=${socket.role})`);
+                return;
+            }
+
+            const orderId = (data && typeof data === 'object') ? data.id : data;
+            if (orderId === undefined || orderId === null || String(orderId).trim() === '') return;
+
+            const orderIndex = Array.isArray(store.orders)
+                ? store.orders.findIndex(x => x && String(x.id) === String(orderId))
+                : -1;
+            if (orderIndex === -1) return;
+
+            const order = store.orders[orderIndex];
+            const cancelMessage = 'Η παραγγελία σου ακυρώθηκε από το κατάστημα';
+
+            // a) Αφαίρεση από ενεργές παραγγελίες (χωρίς updateStoreStats / τζίρο / wallets)
+            store.orders.splice(orderIndex, 1);
+
+            // Καταγραφή στο ιστορικό (orderHistory) με status: 'cancelled' (ποτέ ως completed/τζίρος)
+            const cancelledOrderSnapshot = { ...order, status: 'cancelled' };
+            Logic.dualWriteOrderHistory(socket.store, cancelledOrderSnapshot, db, {
+                status: 'cancelled',
+                closedBy: socket.username || 'Admin',
+                closeAction: 'cancel-order',
+                cancelReason: (data && typeof data === 'object' && data.reason) ? String(data.reason) : 'store_cancelled',
+                paymentMethod: 'cancelled'
+            });
+
+            // b) Επαναφορά αποθέματος (stock) για τα είδη της ακυρωμένης παραγγελίας
+            if (order.from !== 'ΚΛΗΣΗ ΤΡΑΠΕΖΙΟΥ' && typeof order.text === 'string' && order.text.trim()) {
+                restoreStock(store, order.text, 'CANCEL-ORDER');
+            }
+
+            // c) Καθαρισμός ενεργού isRinging / ringOrderId & εκπομπή stop-bell σε admin/προσωπικό/διανομείς
+            const hasRemainingPending = store.orders.some(x => x && x.status === 'pending');
+            let stoppedAnyRing = false;
+            Object.values(activeUsers).forEach((u) => {
+                if (!u || u.store !== socket.store || !Logic.isStaffRole(u.role)) return;
+                const matchesCancelledOrder = u.ringOrderId !== null && u.ringOrderId !== undefined && String(u.ringOrderId) === String(order.id);
+                const shouldClearGenericPendingRing = Boolean(u.isRinging && !hasRemainingPending && !u.ringIsDirect);
+                if (matchesCancelledOrder || shouldClearGenericPendingRing) {
+                    Logic.clearUserRingingState(u);
+                    Logic.emitToUserSockets(io, u, 'stop-bell');
+                    stoppedAnyRing = true;
+                }
+            });
+            if (stoppedAnyRing) {
+                Logic.broadcastStaffList(socket.store, io, storesData, activeUsers);
+            }
+
+            // d) Άμεση εκπομπή order-cancelled ΠΡΙΝ το orders-update ώστε ο client του πελάτη να τη σημάνει ως 'cancelled' και όχι 'completed'
+            io.to(socket.store).emit('order-cancelled', {
+                id: order.id,
+                message: cancelMessage
+            });
+
+            await Logic.updateStoreClients(socket.store, io, storesData, activeUsers, db);
+
+            // e) Push Notification στον πελάτη αν υπάρχει διαθέσιμο FCM token
+            const customerKey = `${socket.store}_${order.from}`;
+            const customerUser = activeUsers[customerKey];
+            const notifTitle = 'ΑΚΥΡΩΣΗ ΠΑΡΑΓΓΕΛΙΑΣ ❌';
+            const notifBody = cancelMessage;
+
+            if (customerUser && customerUser.fcmToken) {
+                Logic.sendPushNotification(
+                    customerUser,
+                    notifTitle,
+                    notifBody,
+                    { type: 'order-cancelled', orderId: String(order.id) },
+                    YOUR_DOMAIN,
+                    admin,
+                    3600,
+                    { storeName: socket.store, username: customerUser.username, storesData, activeUsers, db }
+                );
+            } else if (order.customerToken) {
+                Logic.sendPushNotification(
+                    { fcmToken: order.customerToken, role: 'customer', store: socket.store, username: order.from },
+                    notifTitle,
+                    notifBody,
+                    { type: 'order-cancelled', orderId: String(order.id) },
+                    YOUR_DOMAIN,
+                    admin,
+                    3600,
+                    { storeName: socket.store, username: order.from, storesData, activeUsers, db }
+                );
+            } else {
+                console.log(`⏭️ [PUSH SKIP][cancel-order] store=${socket.store} orderId=${order.id} customer=${order.from} reason=no_customer_token`);
+            }
+        } catch (e) {
+            console.error("❌ Cancel Order Error:", e);
         }
     });
     

@@ -6,13 +6,13 @@ import { PaySystem } from './pay.js?v=4'; // ✅ Force Update
 import { Sundromes } from './sundromes.js?v=4'; 
 import { Apodiksh } from './apodiksh.js?v=4'; // ✅ Force Update
 import { PrintSystem } from './premium-print.js?v=4'; 
-import { Admin } from './admin.js?v=5'; 
-import { AdminUI } from './admin-ui.js?v=4'; 
-import { ReserveTable } from './reserve-table.js?v=6'; 
+import { Admin } from './admin.js?v=6'; 
+import { AdminUI } from './admin-ui.js?v=5'; 
+import { ReserveTable } from './reserve-table.js?v=7'; 
 import { Menu, DEFAULT_CATEGORIES, PRESET_MENUS } from './menu-presets.js?v=4'; 
-import { OrdersUI } from './premium-orders.js?v=12'; 
+import { OrdersUI } from './premium-orders.js?v=13'; 
 import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js';
-import { initPremiumSockets } from './premium-sockets.js?v=13'; // ✅ Persist Fake Orders
+import { initPremiumSockets } from './premium-sockets.js?v=14'; // ✅ Persist Fake Orders & Cancel Sync
 
 const savedSession = localStorage.getItem('bellgo_session');
 if (!savedSession) window.location.replace("login.html");
@@ -92,6 +92,7 @@ window.App = {
     knownOrderIds: new Set(), // ✅ Track printed orders
     
     rewardSettings: { enabled: false, gift: '', target: 5 }, // ✅ NEW: Reward Settings
+    cardPaymentsSettings: { acceptCard: true, acceptCardDelivery: true }, // ✅ NEW: Card Payments (POS) Settings
     softPosSettings: {}, // ✅ NEW: SoftPOS Settings
     posSettings: {}, // ✅ NEW: Physical POS Settings
     posMode: 'auto', // ✅ NEW: POS Mode (auto/ask)
@@ -193,6 +194,7 @@ window.App = {
             // 👨‍🍳 KITCHEN MODE: Καθαρό περιβάλλον
             const btnNew = document.getElementById('btnNewOrderSidebar'); if(btnNew) btnNew.style.display = 'none';
             const btnMenu = document.getElementById('btnMenuToggle'); if(btnMenu) btnMenu.style.display = 'none';
+            const btnCardPay = document.getElementById('btnSettingsCardPayments'); if(btnCardPay) btnCardPay.style.display = 'none';
             const btnExit = document.getElementById('btnKitchenExit'); if(btnExit) btnExit.style.display = 'none';
             const inpHeader = document.getElementById('inpStoreNameHeader'); if(inpHeader) inpHeader.disabled = true;
             const editBtn = document.getElementById('btnEditStoreName'); if(editBtn) editBtn.style.display = 'none'; // Κρύβουμε το μολύβι στην κουζίνα

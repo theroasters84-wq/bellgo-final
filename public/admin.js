@@ -88,6 +88,16 @@ export const Admin = {
                 };
                 app.shiftHygieneSettings = payload.shiftHygiene;
             }
+
+            const acceptCardVal = safeCheck('switchAcceptCard');
+            const acceptCardDeliveryVal = safeCheck('switchAcceptCardDelivery');
+            if (acceptCardVal !== undefined) {
+                payload.cardPayments = {
+                    acceptCard: acceptCardVal,
+                    acceptCardDelivery: acceptCardVal ? Boolean(acceptCardDeliveryVal) : false
+                };
+                app.cardPaymentsSettings = payload.cardPayments;
+            }
             
             const rwEnabled = safeCheck('switchRewardEnabled');
             if (rwEnabled !== undefined) {
@@ -143,6 +153,29 @@ export const Admin = {
     saveSettings: () => {
         window.App.autoSaveSettings();
         document.getElementById('settingsModal').style.display = 'none';
+    },
+
+    saveCardPaymentsSettings: () => {
+        const swCard = document.getElementById('switchAcceptCard');
+        const swDelivery = document.getElementById('switchAcceptCardDelivery');
+        const acceptCard = swCard ? Boolean(swCard.checked) : true;
+        const acceptCardDelivery = acceptCard && swDelivery ? Boolean(swDelivery.checked) : false;
+
+        const cardPayments = { acceptCard, acceptCardDelivery };
+        window.App.cardPaymentsSettings = cardPayments;
+        if (window.socket) {
+            window.socket.emit('save-store-settings', { cardPayments });
+        }
+        if (window.App && typeof window.App.updateCardPaymentsModalUI === 'function') {
+            window.App.updateCardPaymentsModalUI();
+        }
+        alert('✅ Οι ρυθμίσεις πληρωμής με κάρτα αποθηκεύτηκαν!');
+        if (window.App && typeof window.App.closeCardPaymentsModal === 'function') {
+            window.App.closeCardPaymentsModal();
+        } else {
+            const modal = document.getElementById('cardPaymentsModal');
+            if (modal) modal.style.display = 'none';
+        }
     },
 
     

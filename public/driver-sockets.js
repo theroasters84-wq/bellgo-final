@@ -72,7 +72,48 @@ export function initDriverSockets(App, userData) {
     });
 
     socket.on('orders-update', (orders) => {
-        App.activeOrders = orders;
+        App.activeOrders = orders || [];
+        const activeIdSet = new Set(App.activeOrders.map(o => String(o.id)));
+
+        // ✅ Καθαρισμός ανοιχτών modals/παραθύρων για ακυρωμένες/διαγραμμένες παραγγελίες
+        if (App.currentQrOrderId && !activeIdSet.has(String(App.currentQrOrderId))) {
+            const qrModal = document.getElementById('qrModal');
+            if (qrModal) qrModal.style.display = 'none';
+            App.currentQrOrderId = null;
+        }
+        document.querySelectorAll('.order-window').forEach(winEl => {
+            if (winEl.id && winEl.id.startsWith('win-') && !activeIdSet.has(winEl.id.slice(4))) {
+                winEl.remove();
+            }
+        });
+
+        App.renderOrders();
+    });
+
+    // ✅ Άμεσος καθαρισμός ακυρωμένης παραγγελίας & συναγερμού στους Διανομείς
+    socket.on('order-cancelled', (data) => {
+        if (!data || data.id === undefined || data.id === null) return;
+        const cancelledId = String(data.id);
+        App.activeOrders = (App.activeOrders || []).filter(o => String(o.id) !== cancelledId);
+
+        const openWin = document.getElementById(`win-${cancelledId}`);
+        if (openWin) openWin.remove();
+
+        if (App.currentQrOrderId && String(App.currentQrOrderId) === cancelledId) {
+            const qrModal = document.getElementById('qrModal');
+            if (qrModal) qrModal.style.display = 'none';
+            App.currentQrOrderId = null;
+        }
+
+        if (window.AudioEngine) window.AudioEngine.stopAlarm();
+        const overlay = document.getElementById('alarmOverlay');
+        if (overlay) overlay.style.display = 'none';
+        const bell = document.getElementById('driverBellBtn');
+        if (bell) {
+            bell.style.display = 'none';
+            bell.classList.remove('ringing');
+        }
+
         App.renderOrders();
     });
     

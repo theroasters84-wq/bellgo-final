@@ -103,6 +103,20 @@ const DEFAULT_SHIFT_HYGIENE = {
     includeAdminsInAutoOffDuty: false,
     respectStoreClosedForStaff: false
 };
+const DEFAULT_CARD_PAYMENTS = {
+    acceptCard: true,
+    acceptCardDelivery: true
+};
+
+const normalizeCardPaymentsSettings = (raw) => {
+    const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const acceptCard = src.acceptCard !== undefined ? Boolean(src.acceptCard) : DEFAULT_CARD_PAYMENTS.acceptCard;
+    const rawDelivery = src.acceptCardDelivery !== undefined ? Boolean(src.acceptCardDelivery) : DEFAULT_CARD_PAYMENTS.acceptCardDelivery;
+    return {
+        acceptCard,
+        acceptCardDelivery: acceptCard ? rawDelivery : false
+    };
+};
 
 const isMultiDevicePushDisabled = () => process.env.DISABLE_MULTI_DEVICE_PUSH === 'true';
 const isGlobalTokenUniquenessDisabled = () => process.env.DISABLE_GLOBAL_TOKEN_UNIQUENESS === 'true';
@@ -562,6 +576,7 @@ const defaultSettings = {
     cashRegButtons: [], 
     reward: { enabled: false, gift: "Δωρεάν Προϊόν", target: 5 }, 
     shiftHygiene: { ...DEFAULT_SHIFT_HYGIENE },
+    cardPayments: { ...DEFAULT_CARD_PAYMENTS },
     features: {
         pack_chat: false,
         pack_manager: false,
@@ -574,6 +589,8 @@ const defaultSettings = {
 
 module.exports = {
     defaultSettings,
+    DEFAULT_CARD_PAYMENTS,
+    normalizeCardPaymentsSettings,
     ALARM_PUSH_TTL_SECONDS,
     ALARM_RETRY_SCHEDULE_MS,
     ALARM_MAX_RING_WINDOW_MS,
@@ -971,6 +988,76 @@ module.exports = {
         return menuChanged;
     },
 
+    /* ---------------- SHARED STOCK RESTORATION (ORDER CANCELLATION) ---------------- */
+    restoreStock(store, storeName, text, actionName, io, db, storesData) {
+        if (!store || !store.menu || !Array.isArray(store.menu) || typeof text !== 'string' || !text.trim()) return false;
+        let menuChanged = false;
+        console.log(`\n[STOCK RESTORE] === RESTORING STOCK FOR ${actionName} ===`);
+
+        const lines = text.split('\n');
+        lines.forEach(line => {
+            let cleanLine = line
+                .replace(/✅/g, '')
+                .replace(/💶/g, '')
+                .replace(/💳/g, '')
+                .replace(/💵/g, '')
+                .replace(/\+\+/g, '')
+                .replace(/PAID/gi, '')
+                .replace(/\s*\((KERASMA|LATHOS)\)\s*/g, '')
+                .replace(/[\r\n\t]/g, '')
+                .trim();
+            if (!cleanLine || cleanLine.startsWith('[') || cleanLine === '---') return;
+            if (/^(👤|📍|📮|🏢|📞|📝|❗)/.test(cleanLine)) return;
+
+            let qty = 1;
+            let restLine = cleanLine;
+            const qtyMatch = cleanLine.match(/^(\d+)(?:x|X)?\s+(.*)$/);
+            if (qtyMatch) { qty = parseInt(qtyMatch[1], 10); restLine = qtyMatch[2].trim(); }
+            if (!Number.isInteger(qty) || qty <= 0) return;
+
+            let itemName = restLine;
+            const lastColonIdx = restLine.lastIndexOf(':');
+            if (lastColonIdx !== -1) {
+                const possiblePrice = restLine.substring(lastColonIdx + 1).trim();
+                if (/^[\d.,]+$/.test(possiblePrice)) { itemName = restLine.substring(0, lastColonIdx).trim(); }
+            }
+
+            let baseName = itemName.replace(/\s*\(\+.*?\)$/, '').trim();
+            let safeItemName = normalizeTextKey(itemName);
+            let safeBaseName = normalizeTextKey(baseName);
+            if (!safeItemName && !safeBaseName) return;
+
+            for (let cat of store.menu) {
+                if (!cat.items || !Array.isArray(cat.items)) continue;
+                let item = cat.items.find(i => {
+                    if (typeof i !== 'object' || !i.name) return false;
+                    let dbName = normalizeTextKey(i.name);
+                    return dbName === safeItemName || dbName === safeBaseName;
+                });
+                if (item && item.useStock) {
+                    const prevStock = parseInt(item.stock) || 0;
+                    item.stock = prevStock + qty;
+                    if (prevStock <= 0 && item.stock > 0) {
+                        item.enabled = true;
+                        console.log(`[STOCK RESTORE] ✅ RE-ENABLED "${item.name}" (Stock: ${item.stock})`);
+                    } else {
+                        console.log(`[STOCK RESTORE] MATCH: "${item.name}" (${prevStock} -> ${item.stock})`);
+                    }
+                    menuChanged = true;
+                    break;
+                }
+            }
+        });
+
+        if (menuChanged) {
+            console.log(`[STOCK RESTORE] Saving restored menu stock to DB...`);
+            if (db && storesData && storeName) this.saveStoreToFirebase(storeName, db, storesData);
+            if (io && storeName) io.to(storeName).emit('menu-update', store.menu);
+        }
+        console.log(`[STOCK RESTORE] === END STOCK RESTORE ===\n`);
+        return menuChanged;
+    },
+
     async getStoreData(storeName, db, storesData) {
         if (storesData[storeName]) {
             const cachedStore = storesData[storeName];
@@ -988,7 +1075,7 @@ module.exports = {
             return cachedStore;
         }
         console.log(`📥 Loading data for: ${storeName}`);
-        let data = { settings: { ...defaultSettings, shiftHygiene: { ...DEFAULT_SHIFT_HYGIENE } }, menu: [], orders: [], staffTokens: {}, staffDevices: {}, wallets: {}, reservations: [] };
+        let data = { settings: { ...defaultSettings, shiftHygiene: { ...DEFAULT_SHIFT_HYGIENE }, cardPayments: { ...DEFAULT_CARD_PAYMENTS } }, menu: [], orders: [], staffTokens: {}, staffDevices: {}, wallets: {}, reservations: [] };
 
         try {
             if (db) {
@@ -999,7 +1086,8 @@ module.exports = {
                         data.settings = {
                             ...defaultSettings,
                             ...firebaseData.settings,
-                            shiftHygiene: normalizeShiftHygieneSettings(firebaseData.settings.shiftHygiene)
+                            shiftHygiene: normalizeShiftHygieneSettings(firebaseData.settings.shiftHygiene),
+                            cardPayments: normalizeCardPaymentsSettings(firebaseData.settings.cardPayments)
                         };
                     }
                     if (firebaseData.menu) data.menu = firebaseData.menu;
@@ -1077,6 +1165,7 @@ module.exports = {
         if (normalizedRole === 'admin') {
             // ✅ Αφαίρεση raw/hashed PINs από το payload προς admin clients (κρατάμε boolean flags για UI checks)
             const adminSafe = { ...settings };
+            adminSafe.cardPayments = normalizeCardPaymentsSettings(settings.cardPayments);
             adminSafe.hasPin = !!settings.pin;
             adminSafe.hasAdminPin = !!settings.adminPin;
             delete adminSafe.pin;
@@ -1094,12 +1183,13 @@ module.exports = {
                 googleMapsUrl: settings.googleMapsUrl,
                 visibility: settings.visibility,
                 reservationsEnabled: settings.reservationsEnabled,
-                stripeConnectId: settings.stripeConnectId ? true : ""
+                cardPayments: normalizeCardPaymentsSettings(settings.cardPayments)
             };
         }
 
         // Staff (waiter / driver / kitchen / non-admin): αφαίρεση ευαίσθητων credentials & εσωτερικών admin δεδομένων
         const safe = { ...settings };
+        safe.cardPayments = normalizeCardPaymentsSettings(settings.cardPayments);
         delete safe.pin;
         delete safe.adminPin;
         delete safe.adminEmail;
@@ -1402,16 +1492,21 @@ module.exports = {
             const paymentInfo = (structured && structured.payment && typeof structured.payment === 'object') ? structured.payment : {};
 
             const docId = normalizeFirestoreDocId(order.id !== undefined && order.id !== null ? order.id : now, 'order');
+            const resolvedHistoryStatus = (meta && meta.status)
+                ? String(meta.status)
+                : (order.status === 'cancelled' ? 'cancelled' : 'completed');
             const payload = sanitizeForFirestore({
                 schemaVersion: 2,
                 id: order.id !== undefined && order.id !== null ? order.id : docId,
                 store: safeStoreName,
                 from: order.from || null,
                 text: typeof order.text === 'string' ? order.text : '',
-                status: 'completed',
+                status: resolvedHistoryStatus,
                 startTime: order.startTime || null,
                 readyTime: order.readyTime || null,
                 closedAt: now,
+                cancelledAt: resolvedHistoryStatus === 'cancelled' ? now : null,
+                cancelReason: (meta && meta.cancelReason) ? String(meta.cancelReason) : null,
                 dateKey,
                 monthKey,
                 hour,

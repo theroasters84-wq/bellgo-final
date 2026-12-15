@@ -3,7 +3,7 @@ import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/fireb
 import { firebaseConfig, vapidKey, SHOW_STRIPE_PAYMENTS_UI } from './config.js';
 import { Sundromes } from './sundromes.js';
 import { PushNotifications, ShiftDuty, I18n } from './shared-utils.js';
-import { initDriverSockets } from './driver-sockets.js'; // ✅ Import Sockets Logic
+import { initDriverSockets } from './driver-sockets.js?v=2'; // ✅ Import Sockets Logic
 
 // --- AUTH CHECK ---
 const savedSession = localStorage.getItem('bellgo_session');

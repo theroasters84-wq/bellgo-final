@@ -614,8 +614,13 @@ export const OrdersUI = {
              if (!App.printerEnabled) treatBtn = `<button style="background:transparent; border:1px solid #dbdbdb; color:#262626; padding:6px 10px; border-radius:6px; margin-right:8px; cursor:pointer; font-size:14px;" onclick="App.showTreatOptions('${order.id}')" title="Κέρασμα">🎁</button>`;
         }
 
-        if (order.status === 'pending') {
-            actions = `<button class="btn-win-action" style="background:#0095f6; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.acceptOrder(${order.id})">🔊 ΑΠΟΔΟΧΗ</button>`;
+        if (order.status === 'pending' && App.adminMode !== 'kitchen') {
+            actions = `<div style="display:flex; gap:10px; width:100%;">
+                            <button class="btn-win-action" style="background:#0095f6; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; flex:2; width:auto; cursor:pointer;" onclick="App.acceptOrder('${order.id}')">🔊 ΑΠΟΔΟΧΗ</button>
+                            <button class="btn-win-action" style="background:#EF4444; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; flex:1; width:auto; cursor:pointer;" onclick="App.cancelOrder('${order.id}')">❌ ΑΚΥΡΩΣΗ</button>
+                       </div>`;
+        } else if (order.status === 'pending') {
+            actions = `<button class="btn-win-action" style="background:#0095f6; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.acceptOrder('${order.id}')">🔊 ΑΠΟΔΟΧΗ</button>`;
         } else if (order.status === 'cooking') {
             if (order.text.includes('[PICKUP')) {
                 actions = `<button class="btn-win-action" style="background:#f56040; color:white; border-radius:8px; padding:12px; font-weight:600; border:none; width:100%; cursor:pointer;" onclick="App.markReady(${order.id})">🛍️ ΕΤΟΙΜΟ ΓΙΑ ΠΑΡΑΛΑΒΗ</button>`;
@@ -714,7 +719,7 @@ export const OrdersUI = {
     },
     
     // --- WINDOW CONTROLS ---
-    minimizeOrder: (id) => { document.getElementById(`win-${id}`).style.display = 'none'; },
+    minimizeOrder: (id) => { const win = document.getElementById(`win-${id}`); if (win) win.style.display = 'none'; },
     
     acceptOrder: (id) => {
         const App = window.App;
@@ -723,6 +728,25 @@ export const OrdersUI = {
         window.socket.emit('accept-order', id); 
         const win = document.getElementById(`win-${id}`);
         if(win) win.style.display = 'none';
+    },
+
+    cancelOrder: (id) => {
+        const App = window.App;
+        if (!confirm(App.t('cancel_order_confirm') || 'Είστε σίγουροι ότι θέλετε να ακυρώσετε αυτή την παραγγελία;')) return;
+        if (window.AudioEngine) window.AudioEngine.stopAlarm();
+        const bell = document.getElementById('adminBellBtn');
+        if (bell) bell.style.display = 'none';
+        if (window.socket) {
+            window.socket.emit('admin-stop-ringing');
+            window.socket.emit('cancel-order', { id });
+        }
+        const win = document.getElementById(`win-${id}`);
+        if (win) win.remove();
+        const assignModal = document.getElementById('deliveryAssignModal');
+        if (assignModal && String(App.currentAssignOrderId) === String(id)) {
+            assignModal.style.display = 'none';
+            App.currentAssignOrderId = null;
+        }
     },
     
     markReady: (id) => {
@@ -742,6 +766,7 @@ export const OrdersUI = {
     // --- DELIVERY ASSIGN (From admin.js) ---
     openDeliveryAssignModal: (orderId) => {
         const App = window.App;
+        App.currentAssignOrderId = orderId;
         const order = App.activeOrders.find(o => o.id == orderId);
         if (order && !order.text.includes('[DELIVERY')) {
             window.socket.emit('ready-order', orderId, true);

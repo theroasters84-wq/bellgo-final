@@ -380,6 +380,74 @@ export const AdminUI = {
         document.getElementById('tableQrModal').style.display = 'flex';
     },
 
+    openCardPaymentsModal: () => {
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal) settingsModal.style.display = 'none';
+
+        const cfg = (window.App && window.App.cardPaymentsSettings)
+            ? window.App.cardPaymentsSettings
+            : { acceptCard: true, acceptCardDelivery: true };
+
+        const swCard = document.getElementById('switchAcceptCard');
+        const swDelivery = document.getElementById('switchAcceptCardDelivery');
+        if (swCard) swCard.checked = cfg.acceptCard !== false;
+        if (swDelivery) swDelivery.checked = (cfg.acceptCard !== false) && (cfg.acceptCardDelivery !== false);
+
+        if (window.App && typeof window.App.updateCardPaymentsModalUI === 'function') {
+            window.App.updateCardPaymentsModalUI();
+        }
+
+        const modal = document.getElementById('cardPaymentsModal');
+        if (modal) modal.style.display = 'flex';
+    },
+
+    updateCardPaymentsModalUI: () => {
+        const swCard = document.getElementById('switchAcceptCard');
+        const swDelivery = document.getElementById('switchAcceptCardDelivery');
+        const rowDelivery = document.getElementById('rowAcceptCardDelivery');
+        const preview = document.getElementById('cardPaymentsPreview');
+
+        const acceptCard = swCard ? Boolean(swCard.checked) : true;
+        if (swDelivery) {
+            if (!acceptCard) {
+                swDelivery.checked = false;
+                swDelivery.disabled = true;
+            } else {
+                swDelivery.disabled = false;
+            }
+        }
+        if (rowDelivery) {
+            rowDelivery.style.opacity = acceptCard ? '1' : '0.45';
+        }
+
+        const acceptCardDelivery = acceptCard && swDelivery ? Boolean(swDelivery.checked) : false;
+        if (preview) {
+            if (!acceptCard) {
+                preview.style.background = '#fef2f2';
+                preview.style.borderColor = '#fecaca';
+                preview.style.color = '#991b1b';
+                preview.innerHTML = '🚫 <b>Κάρτα ανενεργή:</b> Οι πελάτες θα ενημερώνονται ότι το κατάστημα δέχεται μόνο Μετρητά (σε κατάστημα &amp; delivery).';
+            } else if (!acceptCardDelivery) {
+                preview.style.background = '#fffbeb';
+                preview.style.borderColor = '#fde68a';
+                preview.style.color = '#92400e';
+                preview.innerHTML = '💳 <b>Κάρτα μόνο στον χώρο / παραλαβή:</b> Στο Delivery η επιλογή κάρτας θα απενεργοποιείται με σαφές μήνυμα προς τον πελάτη.';
+            } else {
+                preview.style.background = '#f0fdf4';
+                preview.style.borderColor = '#bbf7d0';
+                preview.style.color = '#166534';
+                preview.innerHTML = '✅ <b>Κάρτα ενεργή παντού (POS):</b> Οι πελάτες μπορούν να δηλώσουν πληρωμή με κάρτα (ασύρματο POS) τόσο στον χώρο όσο και στο Delivery.';
+            }
+        }
+    },
+
+    closeCardPaymentsModal: () => {
+        const modal = document.getElementById('cardPaymentsModal');
+        if (modal) modal.style.display = 'none';
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal) settingsModal.style.display = 'flex';
+    },
+
     toggleAdminChat: () => { 
         const el = document.getElementById('adminChatOverlay');
         const app = window.App;

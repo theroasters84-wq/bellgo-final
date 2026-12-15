@@ -5,11 +5,11 @@ import { StatsUI } from './premium-stats.js';
 import { Sundromes } from './sundromes.js';
 import { Admin } from './admin.js';
 import { AdminUI } from './admin-ui.js';
-import { OrdersUI } from './premium-orders.js?v=11';
+import { OrdersUI } from './premium-orders.js?v=13';
 import { PaySystem } from './pay.js';
 import { Menu } from './menu-presets.js';
 import { I18n, PushNotifications, ShiftDuty } from './shared-utils.js';
-import { initKitchenSockets } from './kitchen-sockets.js'; // ✅ Import Sockets Logic
+import { initKitchenSockets } from './kitchen-sockets.js?v=2'; // ✅ Import Sockets Logic
 import { DNDBot } from './dnd-bot.js'; // ✅ Import DNDBot
 
 const savedSession = localStorage.getItem('bellgo_session');
